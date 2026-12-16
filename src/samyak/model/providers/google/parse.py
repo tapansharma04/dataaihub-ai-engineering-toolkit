@@ -114,8 +114,11 @@ _ALIAS_FOR = re.compile(
     r"`([^`]+)`\s+is an alias for\s+`([^`]+)`",
     re.IGNORECASE,
 )
+# A version-list label: "Shut down: `id`", "*Shut down*: `id`", "*Shut down* : `id`".
+# The colon is required: prose such as "was shut down on December 15, 2026 ...
+# use `lyria-4`" names a replacement, not a shut-down version.
 _SHUT_DOWN_VERSION = re.compile(
-    r"shut\s*down[^`]*`([^`]+)`",
+    r"\bshut\s*down\*{0,2}\s*:\s*`([^`]+)`",
     re.IGNORECASE,
 )
 _BOLD_FIELD = re.compile(
@@ -451,13 +454,15 @@ def _deprecation_table_observations(
             _model_ids_from_cell(cells.get("recommended replacement", ""))
         )
         for model_id in model_ids:
+            # A note such as "None (`x` was shut down ...)" names the model itself.
+            own_replacements = tuple(item for item in replacements if item != model_id)
             observations.append(
                 GoogleModelObservation(
                     provider_model_id=model_id,
                     source=source,
                     deprecation_listing=listing,
                     lifecycle=GoogleLifecycle.RETIRED if retired_listing else None,
-                    replacements=replacements or None,
+                    replacements=own_replacements or None,
                 )
             )
     return tuple(observations)

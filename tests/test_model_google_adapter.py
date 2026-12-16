@@ -311,6 +311,8 @@ def _aistudio_html_catalog():
                 ("gemini-4-carbon", "gemini-4-carbon"),
                 ("deep-research-preview", "deep-research-preview-04-2026"),
                 ("lyria-3.5", "lyria-3.5"),
+                ("lyria-4", "lyria-4"),
+                ("lyria-realtime-exp", "lyria-realtime-exp"),
             )
         ),
     )
@@ -356,6 +358,13 @@ def test_current_ai_studio_html_headings_keep_lifecycle_scopes() -> None:
     # Listed only under "## Previous models {#previous-models}" and shut down.
     realtime = models["google:lyria-realtime-exp"]
     assert realtime.lifecycle.value is LifecycleState.RETIRED
+    # Its deprecation note "None (`lyria-realtime-exp` ... was shut down ...)"
+    # names the model itself; a model is never its own replacement.
+    replacements = realtime.replacement.value or ()
+    assert "google:lyria-realtime-exp" not in {item.samyak_id for item in replacements}
+    # Its page says it "was shut down on December 15, 2026 ... use `lyria-4`":
+    # prose after "shut down" must not retire the recommended model.
+    assert models["google:lyria-4"].lifecycle.value is LifecycleState.ACTIVE
     # Listed under "### Deprecated models {#gemini-4-deprecated-models}".
     assert models["google:gemini-4-argon"].lifecycle.value is LifecycleState.RETIRED
     assert len(models) >= 90
