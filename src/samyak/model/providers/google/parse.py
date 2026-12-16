@@ -58,6 +58,9 @@ _SKIP_INDEX_HEADINGS = frozenset(
     }
 )
 _LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+# Pandoc-style heading attributes, e.g. ``{#previous-models}`` or
+# ``{#stable .hide-from-toc}``.
+_HEADING_ATTRIBUTES = re.compile(r"\{#[A-Za-z0-9._-]+(?:\s+[^{}]*)?\}")
 _TOKEN = re.compile(
     r"(?P<num>[\d,]+)\s*(?P<unit>[kKmM])?(?:\s*tokens?)?\b",
 )
@@ -120,6 +123,7 @@ _BOLD_FIELD = re.compile(
     r"(?P<value>.*?)(?=\s*\*\*|\s*$)",
     re.DOTALL,
 )
+_LINKED_BOLD_LABEL = re.compile(r"\[\*\*([^*\]]+)\*\*\]\([^)]*\)")
 _NAMED_TOKEN_LIMIT = re.compile(
     r"(?P<label>input\s+token\s+limit|output\s+token\s+limit|"
     r"input\s+tokens|output\s+tokens|input\s+context\s+window)\s*:?\s*"
@@ -734,6 +738,8 @@ def _bool_status(raw: str) -> bool | None:
         return None
     token = text.split(".", 1)[0]
     token = re.sub(r"\s*\(.*$", "", token).strip()
+    # Current pages write the negative status as ``not-supported``.
+    token = re.sub(r"^not-supported\b", "not supported", token)
     if token in _TRUE_STATUS or token.startswith("supported"):
         return True
     if token in _FALSE_STATUS or token.startswith("not supported"):
@@ -788,7 +794,10 @@ def _shut_down_version_ids(text: str) -> tuple[str, ...]:
 
 def _bold_fields(raw: str) -> tuple[tuple[str, str], ...]:
     fields: list[tuple[str, str]] = []
-    for match in _BOLD_FIELD.finditer(raw.replace("\n", " ")):
+    # AI Studio writes linked labels both as ``**[label](url)**`` and, since
+    # December 2026, as ``[**label**](url)``. Read the latter as a plain label.
+    text = _LINKED_BOLD_LABEL.sub(r"**\1**", raw)
+    for match in _BOLD_FIELD.finditer(text.replace("\n", " ")):
         label = match.group("link") or match.group("label") or ""
         value = match.group("value") or ""
         fields.append((normalize_heading(label), value.strip()))
@@ -890,8 +899,14 @@ def _page_slug_from_href(href: str) -> str | None:
     return slug
 
 
-def _visible_text(raw: str) -> str:
+def _strip_heading_ids(raw: str) -> str:
+    """Remove AI Studio heading ids: ``{% id="x" %}`` and, since December 2026, ``{#x}``."""
     text = re.sub(r"\{%.*?%\}", "", raw or "", flags=re.DOTALL)
+    return _HEADING_ATTRIBUTES.sub("", text)
+
+
+def _visible_text(raw: str) -> str:
+    text = _strip_heading_ids(raw)
     text = _LINK.sub(r"\1", text)
     text = re.sub(r"`([^`]+)`", r"\1", text)
     text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
@@ -904,17 +919,118 @@ def _header_key(raw: str) -> str:
 
 def _section_heading(raw: str) -> str:
     """Normalize headings after removing AI Studio heading-id directives."""
-    return normalize_heading(re.sub(r"\{%.*?%\}", "", raw, flags=re.DOTALL))
+    return normalize_heading(_strip_heading_ids(raw))
 
 
 def _google_tables(text: str) -> tuple[tuple[dict[str, str], ...], ...]:
-    """Read only pipe tables and AI Studio's documented ``{% table %}`` blocks.
+    """Read pipe tables, AI Studio ``{% table %}`` blocks and HTML tables.
 
     Directive tables are intentionally not generalized Markdown: a header row
     and each data row must be ordered bullet cells separated by ``---``.
     This prevents unrelated directive content from becoming model evidence.
+    HTML tables (AI Studio's format since December 2026) follow the same rule:
+    one ``<thead>`` header row, every body row has exactly that many cells, and
+    attributes such as rowspan/colspan fail rather than shift values between
+    columns.
     """
-    return pipe_tables(text) + _directive_tables(text)
+    return pipe_tables(text) + _directive_tables(text) + _html_tables(text)
+
+
+_HTML_TABLE_OPEN = re.compile(r"<table\b[^>]*>", re.IGNORECASE)
+_HTML_TABLE_CLOSE = re.compile(r"</table\s*>", re.IGNORECASE)
+_HTML_ATTRIBUTED_TAG = re.compile(r"<(?:table|thead|tbody|tr|th|td)\s+[^>]*>", re.IGNORECASE)
+_HTML_SECTION = re.compile(r"<(thead|tbody)>(.*?)</\1\s*>", re.IGNORECASE | re.DOTALL)
+_HTML_ROW = re.compile(r"<tr>(.*?)</tr\s*>", re.IGNORECASE | re.DOTALL)
+_HTML_CELL = re.compile(r"<(th|td)>(.*?)</\1\s*>", re.IGNORECASE | re.DOTALL)
+_HTML_TABLE_TAG = re.compile(r"</?(?:table|thead|tbody|tr|th|td)\b[^>]*>", re.IGNORECASE)
+
+
+def _html_tables(text: str) -> tuple[tuple[dict[str, str], ...], ...]:
+    tables: list[tuple[dict[str, str], ...]] = []
+    position = 0
+    while (opening := _HTML_TABLE_OPEN.search(text, position)) is not None:
+        line = text.count("\n", 0, opening.start()) + 1
+        closing = _HTML_TABLE_CLOSE.search(text, opening.end())
+        if closing is None:
+            raise GoogleParseError(f"Google HTML table at line {line} is missing its closing tag")
+        inner = text[opening.end() : closing.start()]
+        if _HTML_TABLE_OPEN.search(inner):
+            raise GoogleParseError("Google HTML table contains an ambiguous nested table")
+        attributed = _HTML_ATTRIBUTED_TAG.search(opening.group(0) + inner)
+        if attributed is not None:
+            raise GoogleParseError(
+                f"Google HTML table at line {line} has unsupported attributes: "
+                f"{attributed.group(0)}"
+            )
+        parsed = _parse_html_table(inner)
+        if not parsed:
+            raise GoogleParseError(f"Google HTML table at line {line} is malformed")
+        tables.append(parsed)
+        position = closing.end()
+    return tuple(tables)
+
+
+def _parse_html_table(inner: str) -> tuple[dict[str, str], ...]:
+    sections = _HTML_SECTION.findall(inner)
+    if [name.lower() for name, _body in sections] != ["thead", "tbody"]:
+        return ()
+    if _HTML_SECTION.sub("", inner).strip():
+        return ()
+    head_rows = _html_rows(sections[0][1])
+    body_rows = _html_rows(sections[1][1])
+    if head_rows is None or body_rows is None or len(head_rows) != 1 or not body_rows:
+        return ()
+    headers = head_rows[0]
+    if len({_header_key(header) for header in headers}) != len(headers):
+        return ()
+    if any(len(row) != len(headers) for row in body_rows):
+        return ()
+    return tuple(dict(zip(headers, row, strict=True)) for row in body_rows)
+
+
+def _html_rows(section: str) -> list[list[str]] | None:
+    """Return each row's cell text, or None when anything sits outside a cell."""
+    rows: list[list[str]] = []
+    for row in _HTML_ROW.findall(section):
+        cells = _HTML_CELL.findall(row)
+        if not cells or _HTML_CELL.sub("", row).strip():
+            return None
+        texts = [_html_cell_text(body) for _tag, body in cells]
+        if any(text is None for text in texts):
+            return None
+        rows.append([text for text in texts if text is not None])
+    if _HTML_ROW.sub("", section).strip():
+        return None
+    return rows
+
+
+_LIST_ITEM = re.compile(r"^(?:[-*+]|\d+\.)\s")
+
+
+def _html_cell_text(body: str) -> str | None:
+    """Return a cell's Markdown in the shape directive cells have.
+
+    HTML cells put a bold label and its value on separate lines
+    (``**Max output**\\n65,536``). In Markdown a single newline inside a
+    paragraph is a space, so paragraph lines are joined (``**Max output**
+    65,536``); list items keep their own line and paragraphs stay separated by
+    a blank line.
+    """
+    if _HTML_TABLE_TAG.search(body):
+        return None
+    paragraphs: list[list[str]] = [[]]
+    for raw in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw.strip()
+        if not line:
+            if paragraphs[-1]:
+                paragraphs.append([])
+            continue
+        lines = paragraphs[-1]
+        if lines and not _LIST_ITEM.match(line):
+            lines[-1] = f"{lines[-1]} {line}"
+        else:
+            lines.append(line)
+    return "\n\n".join("\n".join(lines) for lines in paragraphs if lines)
 
 
 def _directive_tables(text: str) -> tuple[tuple[dict[str, str], ...], ...]:

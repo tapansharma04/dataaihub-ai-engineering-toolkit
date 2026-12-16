@@ -18,7 +18,7 @@ Corpus Intelligence inspects a local document directory, collects evidence, expl
 
 Keep a local catalog of provider-documented API models, verified from official documentation rather than guessed from marketing pages or live API probes.
 
-v0.4.1 covers these serving sources: **anthropic**, **fireworks**, **google**, **openai**, and **together**. Refresh one provider, or refresh all of them sequentially with `samyak model update all`. Other providers' records stay in the overlay.
+v0.4.2 covers these serving sources: **anthropic**, **fireworks**, **google**, **openai**, and **together**. Refresh one provider, or refresh all of them sequentially with `samyak model update all`. Other providers' records stay in the overlay.
 
 ```bash
 samyak model update openai
@@ -72,7 +72,7 @@ workspace horizontally to inspect all selected columns.
 - Data engineers validating knowledge-base handoffs
 - Platform and QA teams adding corpus checks to local workflows or CI
 
-## Features (v0.4.1)
+## Features (v0.4.2)
 
 - Corpus inventory (supported / unsupported / analyzed, by format)
 - Empty and whitespace-only document detection
@@ -397,7 +397,7 @@ Samyak Corpus Intelligence Report
 
 Product:                  samyak
 Capability:               corpus
-Version:                  0.4.1
+Version:                  0.4.2
 
 Corpus
 ------
@@ -441,7 +441,7 @@ Example identity fields:
 {
   "product": "samyak",
   "capability": "corpus",
-  "version": "0.4.1"
+  "version": "0.4.2"
 }
 ```
 
@@ -525,6 +525,7 @@ Controlled detection validation covers empty documents, exact duplicates, size o
 - Model facts are taken from captured documentation, not from probing provider APIs
 - A provider refresh replaces that provider's records; it does not invent missing detail-page facts when a model page cannot be retrieved
 - In the 0.4.1 compatibility update, Together's discontinued GLM 5.2 and Kimi K2.6 quickstarts are no longer acquired. A later refresh can therefore leave specifications that existed only in those documents as `not_verified`; Samyak retains remaining inventory and lifecycle evidence and never copies replacement-model specifications.
+- 0.4.2 reads Google AI Studio's December 2026 documentation format: HTML tables, `{#id}` heading anchors, `[**label**](url)` capability labels, and `not-supported` status text. Earlier Samyak versions fail the Google refresh against those pages with "Google models index did not list any Gemini API models".
 
 ## Samyak by DataAIHub
 

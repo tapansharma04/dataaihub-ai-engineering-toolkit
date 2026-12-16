@@ -297,6 +297,134 @@ def test_directive_tables_reject_ambiguous_or_malformed_grammar(table: str, mess
         )
 
 
+def _aistudio_html_catalog():
+    """Faithful 2026-12-16 AI Studio pages: HTML tables and ``{#id}`` headings."""
+    retrieved_at = "2026-12-16T12:00:00+00:00"
+    sources = (
+        _source(SOURCE_ID_MODELS_INDEX, "aistudio-html-models.md", MODELS_INDEX_URL, retrieved_at),
+        _source(
+            SOURCE_ID_DEPRECATIONS, "aistudio-html-deprecations.md", DEPRECATIONS_URL, retrieved_at
+        ),
+        *(
+            _model_page(f"models/aistudio-html-{fixture}.md", model_page_url(slug), retrieved_at)
+            for fixture, slug in (
+                ("gemini-4-carbon", "gemini-4-carbon"),
+                ("deep-research-preview", "deep-research-preview-04-2026"),
+                ("lyria-3.5", "lyria-3.5"),
+            )
+        ),
+    )
+    catalog = catalog_from_google_sources(
+        sources,
+        generated_at=GENERATED_AT,
+        verified_at=VERIFIED_AT,
+        overlay=CatalogOverlay.BUNDLED,
+    )
+    return {record.samyak_id: record for record in catalog.models}
+
+
+def test_current_ai_studio_html_documents_extract_ids_limits_and_capabilities() -> None:
+    models = _aistudio_html_catalog()
+    carbon = models["google:gemini-4-carbon"]
+    assert carbon.display_name.value == "Gemini 4 Carbon"
+    assert carbon.lifecycle.value is LifecycleState.ACTIVE
+    assert carbon.context_window.value.tokens == 1_048_576
+    assert carbon.context_window.value.kind is ContextWindowKind.COMBINED
+    # "65,536 (default synchronous) / up to 1,048,576 (with long decode)"
+    assert carbon.max_output_tokens.status is FactStatus.NOT_VERIFIED
+    assert carbon.tool_calling.value is True
+    assert carbon.structured_output.value is True
+    assert carbon.input_modalities.value == (
+        Modality.TEXT,
+        Modality.IMAGE,
+        Modality.VIDEO,
+        Modality.AUDIO,
+    )
+
+    # "Agent code" pages take their id from the ``## id {#anchor}`` heading.
+    research = models["google:deep-research-preview-04-2026"]
+    assert research.max_input_tokens.value == 1_048_576
+    assert research.max_output_tokens.value == 65_536
+
+    lyria = models["google:lyria-3.5"]
+    assert lyria.lifecycle.value is LifecycleState.ACTIVE
+    assert lyria.tool_calling.value is False  # written "not-supported"
+
+
+def test_current_ai_studio_html_headings_keep_lifecycle_scopes() -> None:
+    models = _aistudio_html_catalog()
+    # Listed only under "## Previous models {#previous-models}" and shut down.
+    realtime = models["google:lyria-realtime-exp"]
+    assert realtime.lifecycle.value is LifecycleState.RETIRED
+    # Listed under "### Deprecated models {#gemini-4-deprecated-models}".
+    assert models["google:gemini-4-argon"].lifecycle.value is LifecycleState.RETIRED
+    assert len(models) >= 90
+
+
+@pytest.mark.parametrize(
+    ("raw", "heading"),
+    (
+        ("Previous models {#previous-models}", "previous models"),
+        ("Stable {#stable .hide-from-toc}", "stable"),
+        ("Deprecated models {#gemini-4-deprecated-models}", "deprecated models"),
+        ('Pricing  {% id="pricing" %}', "pricing"),
+    ),
+)
+def test_section_headings_ignore_both_heading_id_syntaxes(raw: str, heading: str) -> None:
+    from samyak.model.providers.google.parse import _section_heading
+
+    assert _section_heading(raw) == heading
+
+
+def _html_table(*rows: str, head: str = "<tr><th>Model</th><th>Endpoint</th></tr>") -> str:
+    return f"<table>\n<thead>\n{head}\n</thead>\n<tbody>\n{''.join(rows)}\n</tbody>\n</table>"
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    (
+        (_html_table("<tr><td>[A](/docs/models/a)</td></tr>"), "malformed"),
+        (_html_table("<tr><td>A</td><td>`gemini-a`</td><td>extra</td></tr>"), "malformed"),
+        (_html_table('<tr><td rowspan="2">A</td><td>`gemini-a`</td></tr>'), "attributes"),
+        (_html_table("<tr><td>A</td>stray<td>`gemini-a`</td></tr>"), "malformed"),
+        ("<table>\n<thead>\n<tr><th>Model</th></tr>\n</thead>", "closing tag"),
+        (
+            "<table><thead><tr><th>Model</th></tr></thead><tbody><tr><td><table>"
+            "</td></tr></tbody></table></table>",
+            "nested table",
+        ),
+    ),
+)
+def test_html_tables_reject_ambiguous_or_malformed_markup(table: str, message: str) -> None:
+    with pytest.raises(GoogleParseError, match=message):
+        parse_google_sources(
+            (
+                captured_markdown(
+                    source_id=SOURCE_ID_MODELS_INDEX,
+                    source_url=MODELS_INDEX_URL,
+                    body=f"# Models\n{table}\n",
+                    retrieved_at=RETRIEVED_AT,
+                ),
+            )
+        )
+
+
+def test_html_table_cells_join_labels_with_values_and_keep_list_items() -> None:
+    table = _html_table(
+        "<tr>\n<th>\n\nProperty\n\n</th>\n<td>\n\n"
+        "**Input token limit**\n1,048,576\n**Output token limit**\n65,536\n\n"
+        "*   Stable: `gemini-a`\n*   *Shut down*: `gemini-a-001`\n\n</td>\n</tr>",
+        head="<tr><th>Property</th><th>Description</th></tr>",
+    )
+    from samyak.model.providers.google.parse import _google_tables
+
+    (rows,) = _google_tables(table)
+    assert rows[0]["Description"] == (
+        "**Input token limit** 1,048,576 **Output token limit** 65,536\n\n"
+        "*   Stable: `gemini-a`\n*   *Shut down*: `gemini-a-001`"
+    )
+
+
 def test_deprecation_retirement_scope_does_not_leak_to_current_or_sibling_tables() -> None:
     body = """# Gemini deprecations
 Already-shutdown models are listed under the **Deprecated models** sections.
