@@ -9,6 +9,7 @@ Current commands:
   samyak model update google    Refresh the local Google Gemini API model catalog
   samyak model update fireworks Refresh the local Fireworks AI model catalog
   samyak model update together  Refresh the local Together AI model catalog
+  samyak model update nvidia    Refresh the local NVIDIA hosted-endpoint model catalog
   samyak model update all       Refresh every supported provider sequentially
   samyak model history          Show documented model lifecycle history
   samyak model query            Query documented model capabilities locally
@@ -96,6 +97,7 @@ from samyak.model.update import (
     update_anthropic_catalog,
     update_fireworks_catalog,
     update_google_catalog,
+    update_nvidia_catalog,
     update_openai_catalog,
     update_together_catalog,
 )
@@ -223,7 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
             "model catalog. Browse Model Intelligence after "
             "`samyak model update openai`, `samyak model update anthropic`, "
             "`samyak model update google`, `samyak model update fireworks`, "
-            "or `samyak model update together`. "
+            "`samyak model update together`, or `samyak model update nvidia`. "
             "The server binds to 127.0.0.1. Data stays on this machine."
         ),
     )
@@ -651,6 +653,7 @@ _UPDATE_HANDLERS = {
     "google": (update_google_catalog, "Google"),
     "fireworks": (update_fireworks_catalog, "Fireworks"),
     "together": (update_together_catalog, "Together"),
+    "nvidia": (update_nvidia_catalog, "NVIDIA"),
 }
 
 

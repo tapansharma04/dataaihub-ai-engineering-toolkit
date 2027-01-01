@@ -9,6 +9,7 @@ No execution, imports, or cross-file lookup.
 from __future__ import annotations
 
 import ast
+from urllib.parse import urlparse
 
 from samyak.app.extractors.constant_bindings import (
     ConstantBindingTable,
@@ -28,6 +29,10 @@ MODEL_SLOT_KEYS = frozenset({"model", "model_id", "model_name"})
 MODEL_KWARG_NAMES = frozenset({"model", "model_id"})
 PROVIDER_OPENAI = "openai"
 PROVIDER_ANTHROPIC = "anthropic"
+PROVIDER_NVIDIA = "nvidia"
+_NVIDIA_API_HOST = "integrate.api.nvidia.com"
+_OPENAI_CLIENT_NAMES = frozenset({"OpenAI", "AsyncOpenAI", "ChatOpenAI", "OpenAIEmbeddings"})
+_BASE_URL_KWARGS = frozenset({"base_url", "openai_api_base"})
 _MAX_EXPRESSION_CHARS = 160
 _GETENV_NAMES = frozenset({"getenv", "getenvb"})
 
@@ -47,6 +52,7 @@ class _Extractor(ast.NodeVisitor):
         self._bindings = bindings
         self._observations: list[Observation] = []
         self._imported_providers: set[str] = set()
+        self._openai_client_providers: set[str] = set()
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -76,6 +82,8 @@ class _Extractor(ast.NodeVisitor):
             self.generic_visit(node)
             return
         symbol = _call_symbol(node.func)
+        if symbol in _OPENAI_CLIENT_NAMES:
+            self._openai_client_providers.add(self._openai_client_provider(node))
         for keyword in node.keywords:
             if keyword.arg not in MODEL_KWARG_NAMES:
                 continue
@@ -91,6 +99,31 @@ class _Extractor(ast.NodeVisitor):
                 continue
             self._emit_dict_slot(key, value_node)
         self.generic_visit(node)
+
+    def _openai_client_provider(self, node: ast.Call) -> str:
+        """Serving provider of one OpenAI-compatible client, from its base URL."""
+        for keyword in node.keywords:
+            if keyword.arg not in _BASE_URL_KWARGS:
+                continue
+            url = _string_constant(keyword.value)
+            if url is None and isinstance(keyword.value, ast.Name):
+                binding = self._bindings.resolve(keyword.value.id)
+                url = None if binding is None else binding.value
+            if url is not None and _is_nvidia_url(url):
+                return PROVIDER_NVIDIA
+        return PROVIDER_OPENAI
+
+    def _serving_provider(self) -> str | None:
+        """The one provider this file's model ids belong to, if established.
+
+        NVIDIA is normally called through the OpenAI SDK. When a file has
+        clients for both services, no provider is attached.
+        """
+        providers = set(self._imported_providers)
+        if PROVIDER_NVIDIA in self._openai_client_providers:
+            providers.discard(PROVIDER_OPENAI)
+            providers |= self._openai_client_providers
+        return next(iter(providers)) if len(providers) == 1 else None
 
     def _emit_call_slot(self, key: str, value_node: ast.expr, symbol: str | None) -> None:
         literal = _string_constant(value_node)
@@ -209,9 +242,7 @@ class _Extractor(ast.NodeVisitor):
         return True
 
     def finish(self) -> tuple[Observation, ...]:
-        unique_provider: str | None = None
-        if len(self._imported_providers) == 1:
-            unique_provider = next(iter(self._imported_providers))
+        unique_provider = self._serving_provider()
         attached: list[Observation] = []
         for item in self._observations:
             if (
@@ -257,7 +288,16 @@ def _provider_from_module(name: str) -> str | None:
         return PROVIDER_OPENAI
     if name == PROVIDER_ANTHROPIC or name.startswith("anthropic."):
         return PROVIDER_ANTHROPIC
+    if name == "langchain_nvidia_ai_endpoints" or name.startswith("langchain_nvidia_ai_endpoints."):
+        return PROVIDER_NVIDIA
     return None
+
+
+def _is_nvidia_url(url: str) -> bool:
+    try:
+        return urlparse(url).hostname == _NVIDIA_API_HOST
+    except ValueError:
+        return False
 
 
 def _string_constant(node: ast.expr) -> str | None:

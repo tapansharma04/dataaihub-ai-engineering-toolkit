@@ -5,7 +5,7 @@ stable. Aliases are separate records; they do not replace canonical identity.
 
 Provider ids are validated slugs, not free-form HTML text. Adapters currently
 exist for ``openai``, ``anthropic``, ``google`` (Gemini API), ``fireworks``,
-and ``together``.
+``together``, and ``nvidia``.
 Identity remains an open slug so a closed provider enum is not required.
 ``provider_id`` is the serving source whose documentation establishes the
 offering, not the model creator.

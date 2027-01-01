@@ -151,7 +151,7 @@ that claim's provenance.
 Export schema 1 is unchanged. The export embeds the catalog after selection.
 It does not add observations the normalizer discarded.
 
-Each of the five provider normalizers groups observations by model identity
+Each of the six provider normalizers groups observations by model identity
 and then selects each fact on its own. The steps below are the current
 selection rule. Numeric ranks are not catalog fields and are not export
 fields. Which document class has which rank is provider-specific.

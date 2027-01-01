@@ -31,9 +31,9 @@ class ObservationKind(StrEnum):
 class Observation:
     """One extracted fact from source or structured config.
 
-    ``provider_id`` is source evidence only (same-file SDK import). It is never
-    filled from a model catalog. ``unbound_reason`` / ``expression`` apply only
-    to ``ai_operation`` rows; they are not model ids. ``operation_kind`` is set
+    ``provider_id`` is source evidence only (same-file SDK import or client
+    base URL). It is never filled from a model catalog. ``unbound_reason`` / ``expression``
+    apply only to ``ai_operation`` rows; they are not model ids. ``operation_kind`` is set
     only on AI operations (currently ``model_inference``).
     """
 

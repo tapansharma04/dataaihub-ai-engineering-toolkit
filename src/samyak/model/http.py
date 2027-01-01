@@ -45,6 +45,7 @@ class TransportPolicy:
     max_redirects: int = 5
     timeout_seconds: float = 20.0
     allowed_ports: frozenset[int] = frozenset({443})
+    accept: str = "text/markdown, text/plain;q=0.9"
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,7 +378,7 @@ class HttpsTransport:
             method="GET",
             headers={
                 "User-Agent": self._user_agent,
-                "Accept": "text/markdown, text/plain;q=0.9",
+                "Accept": self._policy.accept,
                 "Accept-Encoding": "identity",
             },
         )

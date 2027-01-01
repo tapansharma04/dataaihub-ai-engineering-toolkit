@@ -45,6 +45,7 @@ _PROVIDER_FILTER_LABEL = {
     "anthropic": "Anthropic",
     "fireworks": "Fireworks",
     "google": "Google",
+    "nvidia": "NVIDIA",
     "openai": "OpenAI",
     "together": "Together",
 }
@@ -469,7 +470,7 @@ def _capability_explorer(catalog: ModelCatalog, server_scope: Sequence[ModelReco
         '<label><input type="checkbox" data-q="documentation" value="legacy_uncertified"> Add legacy</label>'
         '<label><input type="checkbox" data-q="documentation" value="historical_reference_only"> Add historical</label>'
         '<label><input type="checkbox" data-q="documentation" value="not_observed_in_current_capture"> Add not observed</label>'
-        '<label>Provider <select data-q="provider" multiple><option value="anthropic">Anthropic</option><option value="fireworks">Fireworks</option><option value="google">Google</option><option value="openai">OpenAI</option><option value="together">Together</option></select></label>'
+        '<label>Provider <select data-q="provider" multiple><option value="anthropic">Anthropic</option><option value="fireworks">Fireworks</option><option value="google">Google</option><option value="nvidia">NVIDIA</option><option value="openai">OpenAI</option><option value="together">Together</option></select></label>'
         '<label>Lifecycle <select data-q="lifecycle"><option value="">Any</option><option value="active">Active</option><option value="legacy">Legacy</option><option value="deprecated">Deprecated</option><option value="retired">Retired</option></select></label>'
         '<label>Tool calling <select data-q="tool"><option value="">Any</option>'
         '<option value="true">True</option><option value="false">False</option></select></label>'
@@ -582,8 +583,9 @@ def _refresh_html() -> str:
         f'<p class="muted">Refresh with <code>{_e(UPDATE_COMMAND)}</code>, '
         "<code>samyak model update anthropic</code>, "
         "<code>samyak model update google</code>, "
-        "<code>samyak model update fireworks</code>, or "
-        "<code>samyak model update together</code>.</p>"
+        "<code>samyak model update fireworks</code>, "
+        "<code>samyak model update together</code>, or "
+        "<code>samyak model update nvidia</code>.</p>"
     )
 
 

@@ -37,8 +37,9 @@ def render_workspace(
             f"Refresh Model Intelligence with <code>{_e(UPDATE_COMMAND)}</code>, "
             "<code>samyak model update anthropic</code>, "
             "<code>samyak model update google</code>, "
-            "<code>samyak model update fireworks</code>, or "
-            "<code>samyak model update together</code>.</p>",
+            "<code>samyak model update fireworks</code>, "
+            "<code>samyak model update together</code>, or "
+            "<code>samyak model update nvidia</code>.</p>",
             "</footer>",
         ]
     )

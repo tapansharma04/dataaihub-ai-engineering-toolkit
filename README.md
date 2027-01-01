@@ -18,7 +18,7 @@ Corpus Intelligence inspects a local document directory, collects evidence, expl
 
 Keep a local catalog of provider-documented API models, verified from official documentation rather than guessed from marketing pages or live API probes.
 
-v0.4.3 covers these serving sources: **anthropic**, **fireworks**, **google**, **openai**, and **together**. Refresh one provider, or refresh all of them sequentially with `samyak model update all`. Other providers' records stay in the overlay.
+v0.4.3 covers these serving sources: **anthropic**, **fireworks**, **google**, **nvidia**, **openai**, and **together**. Refresh one provider, or refresh all of them sequentially with `samyak model update all`. Other providers' records stay in the overlay.
 
 ```bash
 samyak model update openai
@@ -27,6 +27,8 @@ samyak view
 ```
 
 `samyak model update` is Samyak's **only network command**. It fetches official documentation over HTTPS and writes `models/catalog.json` under the local Samyak cache. No API key, account, or provider SDK is required. Browse the catalog in `samyak view` afterward; the viewer itself stays on loopback and does not refresh the catalog.
+
+For **nvidia**, the catalog covers the hosted API at `integrate.api.nvidia.com`. NVIDIA removes retired models from its listings, so Samyak also reads each documented model's public endpoint specification, which keeps the retirement date. An NVIDIA refresh makes about 200 small requests and takes around a minute. `samyak app check` attributes a model to NVIDIA when the file's OpenAI client uses that base URL, or when it imports `langchain_nvidia_ai_endpoints`.
 
 There is no `samyak model list` or `samyak model show`. Model Intelligence is not a pricing, ranking, or recommendation product.
 
@@ -68,7 +70,7 @@ workspace horizontally to inspect all selected columns.
 ## Who it is for
 
 - AI / ML engineers preparing document corpora for RAG or other retrieval workflows
-- Engineers choosing among documented API models from Anthropic, Fireworks, Google, OpenAI, or Together
+- Engineers choosing among documented API models from Anthropic, Fireworks, Google, NVIDIA, OpenAI, or Together
 - Data engineers validating knowledge-base handoffs
 - Platform and QA teams adding corpus checks to local workflows or CI
 
@@ -91,7 +93,7 @@ workspace horizontally to inspect all selected columns.
 - Corpus analysis is fully local — no network, no API keys, no telemetry
 - Optional local run history (`--save`) and loopback viewer (`samyak view`)
 - Baseline → current comparison of two saved runs
-- Local model catalog from official Anthropic, Fireworks, Google, OpenAI, and Together documentation
+- Local model catalog from official Anthropic, Fireworks, Google, NVIDIA, OpenAI, and Together documentation
 - `samyak model update` for one serving source, or `samyak model update all` (the only network commands; no API key)
 - Offline model-catalog browsing in `samyak view` after a refresh
 - `samyak model history` to inspect previously observed documented lifecycle changes (local; no network)
@@ -521,8 +523,9 @@ Controlled detection validation covers empty documents, exact duplicates, size o
 - Finding path lists in reports are bounded samples; full counts remain in evidence
 - Multi-gigabyte *corpora* are processed incrementally and do not require holding all document text in RAM
 - Local run history is opt-in (`--save`); there is no automatic cleanup yet
-- Model Intelligence currently covers official Anthropic, Fireworks, Google (Gemini API), OpenAI, and Together documentation — not partner platforms, other serving sources, pricing, or recommendations
-- Model facts are taken from captured documentation, not from probing provider APIs
+- Model Intelligence currently covers official Anthropic, Fireworks, Google (Gemini API), NVIDIA (hosted endpoints), OpenAI, and Together documentation — not partner platforms, other serving sources, pricing, or recommendations
+- Model facts are taken from captured documentation, not from probing provider APIs. For NVIDIA this includes its public, unauthenticated `/v1/models` listing; no inference endpoint is called
+- NVIDIA's end-of-support schedule for self-hosted NIM containers is separate from hosted-endpoint retirement and is not covered. NVIDIA models without a public endpoint specification have no recorded retirement date
 - A provider refresh replaces that provider's records; it does not invent missing detail-page facts when a model page cannot be retrieved
 - In the 0.4.1 compatibility update, Together's discontinued GLM 5.2 and Kimi K2.6 quickstarts are no longer acquired. A later refresh can therefore leave specifications that existed only in those documents as `not_verified`; Samyak retains remaining inventory and lifecycle evidence and never copies replacement-model specifications.
 - 0.4.2 reads Google AI Studio's December 2026 documentation format: HTML tables, `{#id}` heading anchors, `[**label**](url)` capability labels, and `not-supported` status text. Earlier Samyak versions fail the Google refresh against those pages with "Google models index did not list any Gemini API models".
