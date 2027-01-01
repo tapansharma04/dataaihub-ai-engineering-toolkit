@@ -1,10 +1,11 @@
 """Captured NVIDIA documents. No network access.
 
-Three public, unauthenticated document classes describe the hosted catalog:
+Four public, unauthenticated document classes describe the hosted catalog:
 
 - the ``/v1/models`` listing: exact API ids that are currently served
 - docs.api.nvidia.com index pages: documented model names, including retired ones
 - one endpoint specification per model: API id, retirement notice, capabilities
+- one endpoint description per model: publisher and display name
 
 NVIDIA removes a retired model from the listing and from its catalog search.
 The endpoint specification stays published, so the index pages are what make
@@ -38,6 +39,7 @@ ENDPOINT_PATH_PREFIX = "/v2/endpoints/qc69jvmznzxy"
 SOURCE_ID_LISTING = "nvidia-docs-models"
 SOURCE_ID_INDEX_PREFIX = "nvidia-docs-index"
 SOURCE_ID_MODEL_PAGE_PREFIX = "nvidia-docs-model-page"
+SOURCE_ID_MODEL_CARD_PREFIX = "nvidia-docs-model-card"
 
 LISTING_URL = f"https://{LISTING_HOST}{LISTING_PATH}"
 REQUIRED_INDEX_PAGE = "llm-apis"
@@ -52,17 +54,20 @@ class NvidiaSourceType(StrEnum):
     LISTING = "listing"
     INDEX = "index"
     MODEL_PAGE = "model_page"
+    MODEL_CARD = "model_card"
 
 
 _SOURCE_KINDS = {
     NvidiaSourceType.LISTING: SourceKind.PROVIDER_API,
     NvidiaSourceType.INDEX: SourceKind.PROVIDER_DOCS,
     NvidiaSourceType.MODEL_PAGE: SourceKind.PROVIDER_DOCS,
+    NvidiaSourceType.MODEL_CARD: SourceKind.PROVIDER_DOCS,
 }
 _MEDIA_TYPES = {
     NvidiaSourceType.LISTING: "application/json",
     NvidiaSourceType.INDEX: "text/markdown",
     NvidiaSourceType.MODEL_PAGE: "application/json",
+    NvidiaSourceType.MODEL_CARD: "application/json",
 }
 
 
@@ -74,6 +79,8 @@ def source_type_for_id(source_id: str) -> NvidiaSourceType:
         return NvidiaSourceType.INDEX
     if prefix == SOURCE_ID_MODEL_PAGE_PREFIX and _SLUG.fullmatch(name):
         return NvidiaSourceType.MODEL_PAGE
+    if prefix == SOURCE_ID_MODEL_CARD_PREFIX and _SLUG.fullmatch(name):
+        return NvidiaSourceType.MODEL_CARD
     raise NvidiaParseError(f"NVIDIA source_id {source_id!r} is not a known documentation source")
 
 
@@ -85,7 +92,8 @@ def source_url_for_id(source_id: str) -> str:
     name = source_id.partition(":")[2]
     if source_type is NvidiaSourceType.INDEX:
         return f"https://{DOCS_HOST}{DOCS_PATH_PREFIX}/{name}.md"
-    return f"https://{ENDPOINT_HOST}{ENDPOINT_PATH_PREFIX}/{name}/spec"
+    url = f"https://{ENDPOINT_HOST}{ENDPOINT_PATH_PREFIX}/{name}"
+    return url if source_type is NvidiaSourceType.MODEL_CARD else f"{url}/spec"
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +147,11 @@ def model_page_descriptors(model_name: str) -> tuple[NvidiaSourceDescriptor, ...
     )
 
 
+def model_card_descriptor(slug: str) -> NvidiaSourceDescriptor:
+    """The endpoint description published beside one endpoint specification."""
+    return NvidiaSourceDescriptor(f"{SOURCE_ID_MODEL_CARD_PREFIX}:{slug}")
+
+
 @dataclass(frozen=True, slots=True)
 class CapturedSource:
     """An NVIDIA document already captured. Bytes are not fetched here."""
@@ -164,6 +177,11 @@ class CapturedSource:
     @property
     def source_type(self) -> NvidiaSourceType:
         return source_type_for_id(self.source_id)
+
+    @property
+    def slug(self) -> str:
+        """Endpoint slug of a specification or description. Empty for the listing."""
+        return self.source_id.partition(":")[2]
 
     @property
     def source_kind(self) -> SourceKind:

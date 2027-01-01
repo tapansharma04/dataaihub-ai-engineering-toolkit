@@ -717,11 +717,20 @@ def _presence_source_ids(record: ModelRecord) -> frozenset[str]:
     observed sources are optional pages, those pages *are* the presence
     evidence.
     """
-    observed = derived_observed_sources(record)
+    observed = [
+        source_id
+        for source_id in derived_observed_sources(record)
+        if not _is_name_only_source(source_id)
+    ]
     inventory = frozenset(
         source_id for source_id in observed if not _is_optional_model_page_source(source_id)
     )
     return inventory if inventory else frozenset(observed)
+
+
+def _is_name_only_source(source_id: str) -> bool:
+    """A display-name document is read only for a model another source documents."""
+    return "-docs-model-card:" in source_id
 
 
 def _is_optional_model_page_source(source_id: str) -> bool:

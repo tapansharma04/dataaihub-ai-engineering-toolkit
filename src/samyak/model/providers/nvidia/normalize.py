@@ -30,6 +30,7 @@ _SOURCE_RANK = {
     NvidiaSourceType.MODEL_PAGE: 2,
     NvidiaSourceType.LISTING: 1,
     NvidiaSourceType.INDEX: 0,
+    NvidiaSourceType.MODEL_CARD: 0,
 }
 _MODALITY = {
     "text": Modality.TEXT,
@@ -104,7 +105,7 @@ def _record_for(
     return ModelRecord(
         identity=identity,
         identity_kind=IdentityKind.CANONICAL,
-        display_name=not_verified,
+        display_name=merged(lambda item: item.display_name),
         aliases=not_verified,
         resolves_to=not_verified,
         family=not_verified,

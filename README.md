@@ -18,7 +18,7 @@ Corpus Intelligence inspects a local document directory, collects evidence, expl
 
 Keep a local catalog of provider-documented API models, verified from official documentation rather than guessed from marketing pages or live API probes.
 
-v0.4.3 covers these serving sources: **anthropic**, **fireworks**, **google**, **nvidia**, **openai**, and **together**. Refresh one provider, or refresh all of them sequentially with `samyak model update all`. Other providers' records stay in the overlay.
+v0.5.0 covers these serving sources: **anthropic**, **fireworks**, **google**, **nvidia**, **openai**, and **together**. Refresh one provider, or refresh all of them sequentially with `samyak model update all`. Other providers' records stay in the overlay.
 
 ```bash
 samyak model update openai
@@ -28,7 +28,7 @@ samyak view
 
 `samyak model update` is Samyak's **only network command**. It fetches official documentation over HTTPS and writes `models/catalog.json` under the local Samyak cache. No API key, account, or provider SDK is required. Browse the catalog in `samyak view` afterward; the viewer itself stays on loopback and does not refresh the catalog.
 
-For **nvidia**, the catalog covers the hosted API at `integrate.api.nvidia.com`. NVIDIA removes retired models from its listings, so Samyak also reads each documented model's public endpoint specification, which keeps the retirement date. An NVIDIA refresh makes about 200 small requests and takes around a minute. `samyak app check` attributes a model to NVIDIA when the file's OpenAI client uses that base URL, or when it imports `langchain_nvidia_ai_endpoints`.
+For **nvidia**, the catalog covers the hosted API at `integrate.api.nvidia.com`. NVIDIA removes retired models from its listings, so Samyak also reads each documented model's public endpoint specification, which keeps the retirement date. Display names come from the description published beside that specification; a model without one stays unnamed. An NVIDIA refresh makes about 300 small requests and can take several minutes. `samyak app check` attributes a model to NVIDIA when the file's OpenAI client uses that base URL, or when it imports `langchain_nvidia_ai_endpoints`.
 
 There is no `samyak model list` or `samyak model show`. Model Intelligence is not a pricing, ranking, or recommendation product.
 
@@ -74,7 +74,7 @@ workspace horizontally to inspect all selected columns.
 - Data engineers validating knowledge-base handoffs
 - Platform and QA teams adding corpus checks to local workflows or CI
 
-## Features (v0.4.3)
+## Features (v0.5.0)
 
 - Corpus inventory (supported / unsupported / analyzed, by format)
 - Empty and whitespace-only document detection
@@ -399,7 +399,7 @@ Samyak Corpus Intelligence Report
 
 Product:                  samyak
 Capability:               corpus
-Version:                  0.4.3
+Version:                  0.5.0
 
 Corpus
 ------
@@ -443,7 +443,7 @@ Example identity fields:
 {
   "product": "samyak",
   "capability": "corpus",
-  "version": "0.4.3"
+  "version": "0.5.0"
 }
 ```
 
@@ -530,6 +530,7 @@ Controlled detection validation covers empty documents, exact duplicates, size o
 - In the 0.4.1 compatibility update, Together's discontinued GLM 5.2 and Kimi K2.6 quickstarts are no longer acquired. A later refresh can therefore leave specifications that existed only in those documents as `not_verified`; Samyak retains remaining inventory and lifecycle evidence and never copies replacement-model specifications.
 - 0.4.2 reads Google AI Studio's December 2026 documentation format: HTML tables, `{#id}` heading anchors, `[**label**](url)` capability labels, and `not-supported` status text. Earlier Samyak versions fail the Google refresh against those pages with "Google models index did not list any Gemini API models".
 - 0.4.3 retires a Google model from a model page only through a version-list entry such as `Shut down: \`id\``. Earlier versions also took the first model id after the words "shut down" in prose, so a page saying a model "was shut down … use `lyria-4`" marked the recommended replacement as retired.
+- 0.5.0 adds **nvidia** as a serving source. `samyak model update all` now refreshes six providers and takes correspondingly longer.
 
 ## Samyak by DataAIHub
 

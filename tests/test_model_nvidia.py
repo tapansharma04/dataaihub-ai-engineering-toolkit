@@ -17,14 +17,17 @@ from samyak.app.observations import ObservationKind
 from samyak.cli import main
 from samyak.model.facts import FactStatus, LifecycleState
 from samyak.model.http import FixtureHop, FixtureTransport, TransportSecurityError
+from samyak.model.override_diagnostic import diagnose_overrides
 from samyak.model.providers.nvidia import NvidiaParseError, captured_document, parse_nvidia_sources
 from samyak.model.providers.nvidia.fetch import nvidia_docs_policy, refresh_nvidia_catalog
 from samyak.model.providers.nvidia.sources import (
     LISTING_URL,
+    SOURCE_ID_MODEL_CARD_PREFIX,
     SOURCE_ID_MODEL_PAGE_PREFIX,
     model_page_descriptors,
     source_url_for_id,
 )
+from samyak.model.source_archive import refresh_id_from_stamp
 from samyak.model.store import FileCatalogStore
 from samyak.model.update import update_nvidia_catalog
 
@@ -51,6 +54,10 @@ def _page_url(slug: str) -> str:
     return source_url_for_id(f"{SOURCE_ID_MODEL_PAGE_PREFIX}:{slug}")
 
 
+def _card_url(slug: str) -> str:
+    return source_url_for_id(f"{SOURCE_ID_MODEL_CARD_PREFIX}:{slug}")
+
+
 def _index_url(page: str) -> str:
     return source_url_for_id(f"nvidia-docs-index:{page}")
 
@@ -68,6 +75,11 @@ def _spec(model_id: str | None, notice: str | None = None, **attributes: object)
     if notice is not None:
         attributes["deprecationNotice"] = notice
     return _json({"openAPISpec": json.dumps(spec), "attributes": json.dumps(attributes)})
+
+
+def _card(publisher: str, display_name: str | None, description: str = "") -> FixtureHop:
+    artifact = {"publisher": publisher, "displayName": display_name, "description": description}
+    return _json({"artifact": artifact})
 
 
 def _index(*titles: str) -> FixtureHop:
@@ -140,6 +152,19 @@ def nvidia_pages(**overrides: FixtureHop) -> dict[str, FixtureHop]:
             "<a href='https://build.nvidia.com/nvidia/nemotron-3_5-embed-1b' target='_blank'>"
             "Nemotron 3.5 Embed</a> or <a href='https://build.nvidia.com/z-ai/glm-5-3-flash'>x</a>.",
         ),
+        _card_url("kimi-k3_1-pro"): _card(
+            "moonshotai", "kimi-k3.1-pro", "# Kimi K3.1 Pro\n\n## Description\n"
+        ),
+        _card_url("nemotron-3_5-embed-1b"): _card(
+            "nvidia", "nemotron-3.5-embed-1b", "# Nemotron 3.5 Embed 1B Overview\n"
+        ),
+        _card_url("arctic-embed-l"): _card("snowflake", "arctic-embed-l", "# Model Overview\n"),
+        _card_url("gpt-oss-120b"): _card("openai", "gpt-oss-120b", "# GPT OSS 120B Overview\n"),
+        _card_url("mixtral-8x7b-instruct"): _card("mistralai", "mixtral-8x7b-instruct-v0.1"),
+        _card_url("inkling"): _card("thinkingmachines", "inkling", "# Inkling\n"),
+        _card_url("qwq-32b"): _card("qwen", "qwq-32b", "# **Model Overview**\n"),
+        _card_url("nvclip"): _card("nvidia", "nvclip", "# NV-CLIP (Commercial Foundation Model)\n"),
+        _card_url("nemotron-3-embed-1b"): missing,
     }
     names = (
         "kimi-k3.1-pro",
@@ -239,6 +264,110 @@ def test_listed_model_without_readable_specification_is_not_called_active() -> N
     assert record.lifecycle.status is FactStatus.UNKNOWN
 
 
+def test_display_names_come_from_the_endpoint_description() -> None:
+    records = _records()
+    name = records["moonshotai/kimi-k3.1-pro"].display_name
+    assert name.status is FactStatus.KNOWN
+    assert name.value == "Kimi K3.1 Pro"
+    assert name.provenance.source_url == _card_url("kimi-k3_1-pro")
+    # The API id and the endpoint slug differ; the slug joins the two documents.
+    mixtral = records["mistralai/mixtral-8x7b-instruct-v0.1"]
+    assert mixtral.display_name.value == "mixtral-8x7b-instruct-v0.1"
+
+
+@pytest.mark.parametrize(
+    ("display_name", "description", "expected"),
+    [
+        ("kimi-k3", "# Kimi-K3\n\n## Description\n", "Kimi-K3"),
+        ("gpt-oss-120b", "# GPT OSS 120B Overview\n", "GPT OSS 120B"),
+        ("qwen3-next-80b-a3b-instruct", "# **Qwen3-Next-80B-A3B-Instruct**\n", None),
+        ("Mistral Large 4", "# mistral large 4\n", "Mistral Large 4"),
+        # Titles that name a family, a section, or a weights file are not this model.
+        ("gemma-3-27b-it", "# Gemma 3 model\n", "gemma-3-27b-it"),
+        ("llama-3.1-70b-instruct", "## Model Information\n", "llama-3.1-70b-instruct"),
+        (
+            "nemotron-3-ultra-550b-a55b",
+            "# NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4\n",
+            "nemotron-3-ultra-550b-a55b",
+        ),
+        ("starcoder2-15b", "", "starcoder2-15b"),
+    ],
+)
+def test_display_name_spelling(display_name: str, description: str, expected: str | None) -> None:
+    card = _card("openai", display_name, description)
+    records = _records(pages=nvidia_pages(**{_card_url("gpt-oss-120b"): card}))
+    expected = expected or "Qwen3-Next-80B-A3B-Instruct"
+    assert records["openai/gpt-oss-120b"].display_name.value == expected
+
+
+@pytest.mark.parametrize(
+    ("publisher", "expected"), [("snowflake", "Arctic Embed L"), ("someone-else", None)]
+)
+def test_listed_model_is_named_only_by_its_own_publisher(
+    publisher: str, expected: str | None
+) -> None:
+    """A specification without an API id leaves the listing to establish it."""
+    pages = nvidia_pages(
+        **{
+            _page_url("arctic-embed-l"): _spec(None),
+            _card_url("arctic-embed-l"): _card(publisher, "Arctic Embed L"),
+        }
+    )
+    record = _records(pages=pages)["snowflake/arctic-embed-l"]
+    assert record.display_name.value == expected
+    assert record.lifecycle.status is FactStatus.UNKNOWN
+
+
+def test_unpublished_description_leaves_the_name_unverified() -> None:
+    result = _refresh()
+    record = next(
+        item
+        for item in result.catalog.models
+        if item.provider_model_id == "nvidia/nemotron-3-embed-1b"
+    )
+    assert record.display_name.status is FactStatus.NOT_VERIFIED
+    assert not result.partial
+
+
+@pytest.mark.parametrize(
+    ("hop", "stage"),
+    [(FixtureHop(status=500), "FETCH"), (_card("openai", None), "PARSE"), (_json({}), "PARSE")],
+)
+def test_failed_description_is_reported_and_keeps_the_other_facts(
+    hop: FixtureHop, stage: str
+) -> None:
+    result = _refresh(nvidia_pages(**{_card_url("gpt-oss-120b"): hop}))
+    assert result.ok and result.partial
+    assert f"SOURCE_{stage}_FAILED:nvidia-docs-model-card:gpt-oss-120b" in {
+        item.code for item in result.notices
+    }
+    record = next(
+        item for item in result.catalog.models if item.provider_model_id == "openai/gpt-oss-120b"
+    )
+    assert record.display_name.status is FactStatus.NOT_VERIFIED
+    assert record.lifecycle.value is LifecycleState.RETIRED
+
+
+def test_archived_descriptions_reproduce_the_catalog_names(tmp_path: Path) -> None:
+    store = FileCatalogStore(root=tmp_path)
+    update_nvidia_catalog(
+        transport=nvidia_transport(nvidia_pages()),
+        store=store,
+        clock=lambda: STAMP,
+        archive_sources=True,
+    )
+    report = diagnose_overrides(
+        archive_root=store.models_dir / "source-archive",
+        generations=(("nvidia", refresh_id_from_stamp(STAMP)),),
+        catalog=store.load(),
+        fact_name="display_name",
+    )
+    assert not [item for item in report.limitations if item.provider == "nvidia"]
+    checks = {item.samyak_id: item.status for item in report.catalog_checks}
+    assert checks["nvidia:openai/gpt-oss-120b"] == checks["nvidia:moonshotai/kimi-k3.1-pro"]
+    assert "mismatch" not in checks.values()
+
+
 def test_replacements_keep_only_captured_api_ids() -> None:
     records = _records()
     embed = records["nvidia/nemotron-3-embed-1b"].replacement.value
@@ -332,6 +461,8 @@ def test_delisted_record_survives_a_failed_page(tmp_path: Path) -> None:
         item for item in store.load().models if item.samyak_id == "nvidia:openai/gpt-oss-120b"
     )
     assert record.lifecycle.value is LifecycleState.RETIRED
+    # Its description was readable, but a name alone is not evidence of presence.
+    assert record.display_name.value == "GPT OSS 120B"
 
 
 @pytest.mark.parametrize(

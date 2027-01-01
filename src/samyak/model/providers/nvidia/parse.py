@@ -7,6 +7,10 @@ Lifecycle comes only from an endpoint specification's retirement notice:
 - notice saying the model is discontinued: retired
 - no notice: nothing is stated. Absence from the listing is not retirement,
   because many models are offered only as downloadable containers.
+
+Display names come only from endpoint descriptions. A description does not
+state an API id, so it is joined to the specification with the same slug, or
+to a listed id with the same publisher and name.
 """
 
 from __future__ import annotations
@@ -24,7 +28,11 @@ from samyak.model.providers.nvidia.observations import (
     NvidiaModelObservation,
     NvidiaSourceRef,
 )
-from samyak.model.providers.nvidia.sources import CapturedSource, NvidiaSourceType
+from samyak.model.providers.nvidia.sources import (
+    CapturedSource,
+    NvidiaSourceType,
+    model_page_descriptors,
+)
 
 _MODEL_ID = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._+-]+$")
 # "| [openai / gpt-oss-120b](https://...) | ..." in a documentation index.
@@ -43,19 +51,38 @@ _REPLACEMENT_LINK = re.compile(
     r"https://build\.nvidia\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)(?=['\"\s>]|$)"
 )
 _TAG = re.compile(r"<[^>]+>")
+_FIRST_HEADING = re.compile(r"^#+[ \t]+(.+)$", re.MULTILINE)
 
 
 def parse_nvidia_sources(
     sources: Sequence[CapturedSource],
 ) -> tuple[NvidiaModelObservation, ...]:
-    """Parse captured NVIDIA documents. Index pages contribute no facts."""
+    """Parse captured NVIDIA documents. Index pages contribute no facts.
+
+    A description is validated on its own, but contributes a name only when
+    the document that establishes its API id is in ``sources`` too.
+    """
     observations: list[NvidiaModelObservation] = []
+    cards: list[tuple[CapturedSource, str, str]] = []
+    ids_by_slug: dict[str, str] = {}
+    listed_ids: dict[tuple[str, str], str] = {}
     for source in sources:
         try:
             if source.source_type is NvidiaSourceType.LISTING:
-                observations.extend(_parse_listing(source))
+                listed = _parse_listing(source)
+                observations.extend(listed)
+                for item in listed:
+                    publisher, name = item.provider_model_id.lower().split("/", 1)
+                    for descriptor in model_page_descriptors(name):
+                        slug = descriptor.source_id.partition(":")[2]
+                        listed_ids[publisher, slug] = item.provider_model_id
             elif source.source_type is NvidiaSourceType.MODEL_PAGE:
-                observations.extend(_parse_model_page(source))
+                documented = _parse_model_page(source)
+                observations.extend(documented)
+                for item in documented:
+                    ids_by_slug[source.slug] = item.provider_model_id
+            elif source.source_type is NvidiaSourceType.MODEL_CARD:
+                cards.append((source, *_parse_model_card(source)))
             else:
                 documented_model_names(source)
         except NvidiaParseError:
@@ -64,6 +91,16 @@ def parse_nvidia_sources(
             raise NvidiaParseError(
                 f"NVIDIA documentation {source.source_id} could not be parsed"
             ) from exc
+    for source, publisher, display_name in cards:
+        model_id = ids_by_slug.get(source.slug) or listed_ids.get((publisher, source.slug))
+        if model_id is not None:
+            observations.append(
+                NvidiaModelObservation(
+                    provider_model_id=model_id,
+                    source=_source_ref(source),
+                    display_name=display_name,
+                )
+            )
     return tuple(observations)
 
 
@@ -151,6 +188,35 @@ def _parse_model_page(source: CapturedSource) -> tuple[NvidiaModelObservation, .
             structured_output=_boolean(capability.get("structuredOutput")),
         ),
     )
+
+
+def _parse_model_card(source: CapturedSource) -> tuple[str, str]:
+    """Return the publisher and display name an endpoint description states."""
+    artifact = json.loads(source.body)["artifact"]
+    publisher = str(artifact.get("publisher") or "").strip().lower()
+    name = " ".join(str(artifact.get("displayName") or "").split())
+    if not name:
+        raise NvidiaParseError(f"NVIDIA documentation {source.source_id} has no display name")
+    return publisher, _published_spelling(name, str(artifact.get("description") or ""))
+
+
+def _published_spelling(name: str, description: str) -> str:
+    """Prefer the description title when it is the same name, properly cased.
+
+    Many display names are the lowercase slug ("kimi-k3") while the title
+    reads "Kimi-K3". Any difference beyond case, spacing, and punctuation
+    means the title names something else, such as a family or a weights file.
+    """
+    heading = _FIRST_HEADING.search(description)
+    if heading is None or name != name.lower():
+        return name
+    title = " ".join(_TAG.sub(" ", heading.group(1)).replace("*", "").split())
+    title = title.removesuffix(" Overview")
+    return title if _letters_and_digits(title) == _letters_and_digits(name) else name
+
+
+def _letters_and_digits(value: str) -> str:
+    return "".join(character for character in value.lower() if character.isalnum())
 
 
 def _embedded_json(value: object) -> dict[str, Any]:

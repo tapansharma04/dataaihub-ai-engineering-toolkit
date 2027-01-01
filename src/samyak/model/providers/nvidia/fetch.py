@@ -40,6 +40,7 @@ from samyak.model.providers.nvidia.sources import (
     NvidiaSourceDescriptor,
     NvidiaSourceType,
     captured_document,
+    model_card_descriptor,
     model_page_descriptors,
     optional_source_descriptors,
     required_source_descriptors,
@@ -55,6 +56,7 @@ _NOTICE_PARTIAL = "PARTIAL_MODEL_PAGES:nvidia"
 _NOTICE_SUBSET = "DOCUMENTED_SUBSET:nvidia"
 # An endpoint that was withdrawn or never made public answers 403, not 404.
 _UNPUBLISHED_STATUSES = frozenset({403, 404})
+_MAY_BE_UNPUBLISHED = frozenset({NvidiaSourceType.MODEL_PAGE, NvidiaSourceType.MODEL_CARD})
 _RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
@@ -141,7 +143,7 @@ def refresh_nvidia_catalog(
     """Fetch public NVIDIA documents and build a catalog in memory.
 
     The model listing and the LLM index are required. Other index pages and
-    the per-model endpoint specifications are best-effort, except that a
+    the per-model specifications and descriptions are best-effort, except that a
     refresh which reads no specification at all fails: it would hold no
     retirement evidence and would replace a catalog that does.
     """
@@ -172,11 +174,13 @@ def refresh_nvidia_catalog(
     names: dict[str, None] = dict.fromkeys(
         model_id.split("/", 1)[1].lower() for model_id in sorted(listed)
     )
+    listed_names = frozenset(names)
     for source in captured:
         if source.source_type is NvidiaSourceType.INDEX:
             names.update(dict.fromkeys(name.lower() for name in documented_model_names(source)))
 
     pages: list[CapturedSource] = []
+    cards: list[CapturedSource] = []
     without_evidence: set[str] = set()
     undocumented = 0
     for name in names:
@@ -184,13 +188,22 @@ def refresh_nvidia_catalog(
         failures.extend(page_failures)
         if page is not None:
             pages.append(page)
-            if parse_nvidia_sources((page,)):
+            documented = bool(parse_nvidia_sources((page,)))
+            if documented or name in listed_names:
+                # A display name is worth a request only for a model with an API id.
+                card = _capture_optional(
+                    transport, model_card_descriptor(page.slug), diagnostics, failures
+                )
+                if card is not None:
+                    cards.append(card)
+            if documented:
                 continue
         without_evidence.add(name)
         undocumented += not page_failures
     if not pages:
         return _failed(NvidiaFetchError("NVIDIA endpoint specifications could not be retrieved"))
     captured.extend(pages)
+    captured.extend(cards)
 
     notices: list[CatalogNotice] = []
     if undocumented:
@@ -261,7 +274,7 @@ def _capture_optional(
         stage = "PARSE"
         parse_nvidia_sources((source,))
     except _DocumentUnpublished as exc:
-        if descriptor.source_type is NvidiaSourceType.MODEL_PAGE:
+        if descriptor.source_type in _MAY_BE_UNPUBLISHED:
             return None
         note_failure(diagnostics, PROVIDER_ID, descriptor.source_id, descriptor.url, exc)
     except (NvidiaFetchError, NvidiaParseError) as exc:
