@@ -44,6 +44,7 @@ from samyak.model.update import (
     update_openai_catalog,
     update_provider_catalog,
 )
+from test_model_nvidia import nvidia_pages, nvidia_transport
 from test_model_update import (
     GOOGLE_INDEX_URL,
     STAMP,
@@ -97,6 +98,10 @@ def _patch_all_transports(
     monkeypatch.setattr(
         "samyak.model.update.together_https_transport",
         lambda clock=None: _together_transport(_together_pages(), clock=clock),
+    )
+    monkeypatch.setattr(
+        "samyak.model.update.nvidia_https_transport",
+        lambda clock=None: nvidia_transport(nvidia_pages(), clock=clock),
     )
     monkeypatch.setattr("samyak.model.update.utc_now_iso", lambda: STAMP)
 
@@ -180,7 +185,14 @@ def test_update_all_discovers_supported_providers_in_registry_order(
     results = update_all_catalogs(store=FileCatalogStore(root=tmp_path / "cache"), clock=_clock)
     assert calls == list(SUPPORTED_PROVIDERS)
     assert tuple(item.provider_id for item in results) == SUPPORTED_PROVIDERS
-    assert set(SUPPORTED_PROVIDERS) == {"anthropic", "fireworks", "google", "openai", "together"}
+    assert set(SUPPORTED_PROVIDERS) == {
+        "anthropic",
+        "fireworks",
+        "google",
+        "nvidia",
+        "openai",
+        "together",
+    }
 
 
 def test_update_all_reuses_existing_provider_update_path(
@@ -534,10 +546,10 @@ def test_cli_update_all_exits_zero_when_all_providers_succeed(
     captured = capsys.readouterr()
     assert code == 0
     assert "Updating model catalogs" in captured.out
-    for label in ("Anthropic", "Fireworks", "Google", "OpenAI", "Together"):
+    for label in ("Anthropic", "Fireworks", "Google", "NVIDIA", "OpenAI", "Together"):
         assert label in captured.out
     assert "Failed" not in captured.out
-    assert "5 providers updated" in captured.out
+    assert "6 providers updated" in captured.out
     assert "0 providers failed" in captured.out
     assert "0 lifecycle changes detected" in captured.out
     assert "Lifecycle changes\n" not in captured.out
@@ -577,12 +589,12 @@ def test_cli_update_all_reports_progress_on_stderr(
     code = main(["model", "update", "all"])
     captured = capsys.readouterr()
     assert code == 0
-    assert "Updating Anthropic (1/5)" in captured.err
-    assert "Updating Together (5/5)" in captured.err
+    assert "Updating Anthropic (1/6)" in captured.err
+    assert "Updating Together (6/6)" in captured.err
     assert " done" in captured.err
     assert captured.err.count(".") >= 5
     assert "Updating model catalogs" in captured.out
-    assert "Updating Anthropic (1/5)" not in captured.out
+    assert "Updating Anthropic (1/6)" not in captured.out
 
 
 def test_cli_update_all_progress_continues_after_a_provider_fails(
@@ -592,10 +604,10 @@ def test_cli_update_all_progress_continues_after_a_provider_fails(
     code = main(["model", "update", "all"])
     captured = capsys.readouterr()
     assert code == 2
-    assert "Updating Google (3/5)" in captured.err
+    assert "Updating Google (3/6)" in captured.err
     assert " failed" in captured.err
-    assert "Updating OpenAI (4/5)" in captured.err
-    assert "Updating Together (5/5)" in captured.err
+    assert "Updating OpenAI (5/6)" in captured.err
+    assert "Updating Together (6/6)" in captured.err
 
 
 def test_cli_update_help_includes_all(capsys: pytest.CaptureFixture[str]) -> None:
@@ -874,7 +886,7 @@ def test_cli_single_provider_update_remains_unchanged(
     assert code == 0
     assert "Updated OpenAI model catalog." in captured.out
     assert "Updating model catalogs" not in captured.out
-    assert "5 providers updated" not in captured.out
+    assert "6 providers updated" not in captured.out
     store = FileCatalogStore()
     providers = {item.provider_id for item in store.load().models}
     assert providers == {"openai"}

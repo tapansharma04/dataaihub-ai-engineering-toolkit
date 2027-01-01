@@ -101,6 +101,32 @@ from samyak.model.providers.google.sources import (
 from samyak.model.providers.google.sources import (
     source_type_for_id as google_source_type,
 )
+from samyak.model.providers.nvidia.errors import NvidiaParseError
+from samyak.model.providers.nvidia.normalize import (
+    _SOURCE_RANK as _NVIDIA_RANK,
+)
+from samyak.model.providers.nvidia.normalize import (
+    _lifecycle_fact as _nvidia_lifecycle_fact,
+)
+from samyak.model.providers.nvidia.normalize import (
+    _lifecycle_value as _nvidia_lifecycle_value,
+)
+from samyak.model.providers.nvidia.normalize import (
+    _observations_for_lifecycle_fields as _nvidia_lifecycle_group,
+)
+from samyak.model.providers.nvidia.normalize import (
+    normalize_nvidia_observations,
+)
+from samyak.model.providers.nvidia.parse import parse_nvidia_sources
+from samyak.model.providers.nvidia.sources import (
+    NvidiaSourceType,
+)
+from samyak.model.providers.nvidia.sources import (
+    captured_document as capture_nvidia,
+)
+from samyak.model.providers.nvidia.sources import (
+    source_type_for_id as nvidia_source_type,
+)
 from samyak.model.providers.openai.errors import OpenAIParseError
 from samyak.model.providers.openai.normalize import (
     _SOURCE_RANK as _OPENAI_RANK,
@@ -164,6 +190,7 @@ _PARSE_ERRORS = (
     AnthropicParseError,
     FireworksParseError,
     GoogleParseError,
+    NvidiaParseError,
     OpenAIParseError,
     TogetherParseError,
     UnicodeError,
@@ -224,6 +251,8 @@ class _ProviderTools:
     lifecycle_group: Callable[[Sequence[Any]], tuple[Any, ...]]
     lifecycle_value: Callable[..., Any]
     lifecycle_fact: Callable[..., Fact[Any]]
+    # Observations that exist only when several documents are read together.
+    parse_joined: Callable[[Sequence[Any]], tuple[Any, ...]] | None = None
 
 
 _PROVIDERS: dict[str, _ProviderTools] = {
@@ -261,6 +290,22 @@ _PROVIDERS: dict[str, _ProviderTools] = {
         lifecycle_group=_google_lifecycle_group,
         lifecycle_value=_google_lifecycle_value,
         lifecycle_fact=_google_lifecycle_fact,
+    ),
+    "nvidia": _ProviderTools(
+        captured=capture_nvidia,
+        parse_one=lambda source: parse_nvidia_sources((source,)),
+        source_type_for_id=nvidia_source_type,
+        ranks=_NVIDIA_RANK,
+        medium_types=frozenset(),
+        normalize=normalize_nvidia_observations,
+        lifecycle_group=_nvidia_lifecycle_group,
+        lifecycle_value=_nvidia_lifecycle_value,
+        lifecycle_fact=_nvidia_lifecycle_fact,
+        parse_joined=lambda sources: tuple(
+            item
+            for item in parse_nvidia_sources(sources)
+            if item.source.source_type is NvidiaSourceType.MODEL_CARD
+        ),
     ),
     "openai": _ProviderTools(
         captured=capture_openai,
@@ -856,6 +901,7 @@ def _load_generation(
         )
     retrieved: list[str] = []
     tools = _PROVIDERS[provider]
+    readable: list[Any] = []
     for item in matched:
         loaded = _read_archived_source(archive_root, provider, refresh_id, item, tools)
         if isinstance(loaded, Limitation):
@@ -877,12 +923,26 @@ def _load_generation(
             )
             continue
         hashes.add(content_hash)
+        readable.append(source)
         parsed.extend(observations)
         statements.extend(
             _statements_from_observations(
                 provider,
                 refresh_id,
                 observations,
+                tools,
+                model_id=model_id,
+                fact_name=fact_name,
+            )
+        )
+    if tools.parse_joined is not None:
+        joined = tools.parse_joined(readable)
+        parsed.extend(joined)
+        statements.extend(
+            _statements_from_observations(
+                provider,
+                refresh_id,
+                joined,
                 tools,
                 model_id=model_id,
                 fact_name=fact_name,

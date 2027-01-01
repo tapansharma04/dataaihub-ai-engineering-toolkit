@@ -30,6 +30,7 @@ _PROVIDER_LABEL = {
     "openai": "OpenAI",
     "anthropic": "Anthropic",
     "google": "Google",
+    "nvidia": "NVIDIA",
     "fireworks": "Fireworks",
     "together": "Together",
 }

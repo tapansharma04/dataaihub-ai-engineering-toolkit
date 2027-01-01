@@ -40,6 +40,10 @@ from samyak.model.providers.google.fetch import (
     google_https_transport,
     refresh_google_catalog,
 )
+from samyak.model.providers.nvidia.fetch import (
+    nvidia_https_transport,
+    refresh_nvidia_catalog,
+)
 from samyak.model.providers.openai.fetch import (
     openai_https_transport,
     refresh_openai_catalog,
@@ -69,10 +73,12 @@ PROVIDER_ANTHROPIC = "anthropic"
 PROVIDER_GOOGLE = "google"
 PROVIDER_FIREWORKS = "fireworks"
 PROVIDER_TOGETHER = "together"
+PROVIDER_NVIDIA = "nvidia"
 SUPPORTED_PROVIDERS = (
     PROVIDER_ANTHROPIC,
     PROVIDER_FIREWORKS,
     PROVIDER_GOOGLE,
+    PROVIDER_NVIDIA,
     PROVIDER_OPENAI,
     PROVIDER_TOGETHER,
 )
@@ -269,6 +275,29 @@ def update_together_catalog(
     """Fetch official Together docs and merge them into the local overlay on success."""
     return update_provider_catalog(
         PROVIDER_TOGETHER,
+        transport=transport,
+        store=store,
+        clock=clock,
+        archive=archive,
+        archive_sources=archive_sources,
+        archive_keep=archive_keep,
+        finalize_archive=finalize_archive,
+    )
+
+
+def update_nvidia_catalog(
+    *,
+    transport: HttpTransport | None = None,
+    store: FileCatalogStore | None = None,
+    clock: Clock | None = None,
+    archive: SourceArchive | None = None,
+    archive_sources: bool = False,
+    archive_keep: int = DEFAULT_ARCHIVE_KEEP,
+    finalize_archive: bool = True,
+) -> CatalogUpdateResult:
+    """Fetch public NVIDIA endpoint docs and merge them into the local overlay on success."""
+    return update_provider_catalog(
+        PROVIDER_NVIDIA,
         transport=transport,
         store=store,
         clock=clock,
@@ -688,11 +717,20 @@ def _presence_source_ids(record: ModelRecord) -> frozenset[str]:
     observed sources are optional pages, those pages *are* the presence
     evidence.
     """
-    observed = derived_observed_sources(record)
+    observed = [
+        source_id
+        for source_id in derived_observed_sources(record)
+        if not _is_name_only_source(source_id)
+    ]
     inventory = frozenset(
         source_id for source_id in observed if not _is_optional_model_page_source(source_id)
     )
     return inventory if inventory else frozenset(observed)
+
+
+def _is_name_only_source(source_id: str) -> bool:
+    """A display-name document is read only for a model another source documents."""
+    return "-docs-model-card:" in source_id
 
 
 def _is_optional_model_page_source(source_id: str) -> bool:
@@ -747,6 +785,14 @@ def _refresh_provider(
             overlay=CatalogOverlay.USER_CACHE,
             diagnostics=diagnostics,
         )
+    if provider_id == PROVIDER_NVIDIA:
+        return refresh_nvidia_catalog(
+            transport,
+            generated_at=generated_at,
+            verified_at=verified_at,
+            overlay=CatalogOverlay.USER_CACHE,
+            diagnostics=diagnostics,
+        )
     raise ModelCatalogError(f"unknown provider {provider_id!r}")
 
 
@@ -761,6 +807,8 @@ def _default_transport(provider_id: str, clock: Clock) -> HttpTransport:
         return fireworks_https_transport(clock=clock)
     if provider_id == PROVIDER_TOGETHER:
         return together_https_transport(clock=clock)
+    if provider_id == PROVIDER_NVIDIA:
+        return nvidia_https_transport(clock=clock)
     raise ModelCatalogError(f"unknown provider {provider_id!r}")
 
 
