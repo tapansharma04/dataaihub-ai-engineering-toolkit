@@ -3,6 +3,7 @@
 Current commands:
   samyak corpus <path>          Corpus Intelligence analysis
   samyak app check <path>       Application Readiness inspection
+  samyak app deps               Retiring models used by installed packages
   samyak view                   Local workspace (run history and model catalog)
   samyak model update openai    Refresh the local OpenAI model catalog
   samyak model update anthropic Refresh the local Anthropic model catalog
@@ -29,9 +30,23 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from samyak.__version__ import __version__
-from samyak.app.errors import ENGINE_EXIT_CODE, FINDINGS_EXIT_CODE, USAGE_EXIT_CODE, AppPathError
-from samyak.app.gate import FAIL_ON_CHOICES, FailPolicy, blocking_gap, matching_findings
-from samyak.app.models import NOTICE_CATALOG_OUTDATED, AppReport
+from samyak.app.deps import inspect_dependencies
+from samyak.app.deps_report import render_deps_report
+from samyak.app.errors import (
+    ENGINE_EXIT_CODE,
+    FINDINGS_EXIT_CODE,
+    USAGE_EXIT_CODE,
+    AppCatalogError,
+    AppPathError,
+)
+from samyak.app.gate import (
+    FAIL_ON_CHOICES,
+    FailPolicy,
+    blocking_gap,
+    matching_findings,
+    matching_package_findings,
+)
+from samyak.app.models import NOTICE_CATALOG_OUTDATED, AppFinding, AppNotice, AppReport
 from samyak.app.pipeline import extract_application
 from samyak.app.report import REPORT_FORMATS as APP_REPORT_FORMATS
 from samyak.app.report import render_app_report
@@ -212,38 +227,42 @@ def build_parser() -> argparse.ArgumentParser:
         "path",
         help="Path to a local application project directory",
     )
-    check.add_argument(
-        "--format",
-        choices=APP_REPORT_FORMATS,
-        default="text",
-        help="Output format: text or json (default: text)",
-    )
-    check.add_argument(
-        "--output",
-        "-o",
-        help="Optional path to write the report (default: stdout)",
-    )
-    check.add_argument(
-        "--fail-on",
-        choices=FAIL_ON_CHOICES,
-        help=(
-            "Exit 1 when application code references a model that is already shut down "
-            "(retired), also when its requests are answered by another model (rerouted), "
-            "or also when it is deprecated in any way (deprecated)"
-        ),
-    )
-    check.add_argument(
-        "--fail-within",
-        type=_non_negative_days,
-        metavar="DAYS",
-        help="Exit 1 when a referenced model is shut down or will be within DAYS days",
-    )
+    _add_app_report_arguments(check, "application code references")
     check.add_argument(
         "--fail-include-non-app",
         action="store_true",
         help="Let tests, benchmarks, examples, and docs trigger the fail options too",
     )
     check.set_defaults(handler=_run_app_check)
+
+    deps = app_sub.add_parser(
+        "deps",
+        help="Find retiring models that installed packages use by default",
+        description=(
+            "Find retiring models that the app's installed Python packages use by default. "
+            "Run it in the app's directory: packages the app imports are listed first. "
+            "Package files are read as text. Nothing is imported, run, installed, or "
+            "downloaded, and the saved model catalog is not refreshed."
+        ),
+        epilog=(
+            "Exit codes: 0 completed (findings alone do not change it); 1 findings "
+            "matched --fail-on or --fail-within; 2 no environment or model catalog, or a "
+            "fail option was set but the app's imports could not be fully read; "
+            "3 unexpected failure."
+        ),
+    )
+    deps.add_argument(
+        "--env",
+        metavar="DIR",
+        help="Python environment to read (default: ./.venv, then ./venv)",
+    )
+    _add_app_report_arguments(deps, "a package the app imports uses")
+    deps.add_argument(
+        "--fail-include-indirect",
+        action="store_true",
+        help="Let packages the app does not import trigger the fail options too",
+    )
+    deps.set_defaults(handler=_run_app_deps)
 
     view = subparsers.add_parser(
         "view",
@@ -609,6 +628,36 @@ def _run_app(args: argparse.Namespace) -> int:
     return USAGE_EXIT_CODE
 
 
+def _add_app_report_arguments(parser: argparse.ArgumentParser, subject: str) -> None:
+    """Output and failure options shared by ``app check`` and ``app deps``."""
+    parser.add_argument(
+        "--format",
+        choices=APP_REPORT_FORMATS,
+        default="text",
+        help="Output format: text or json (default: text)",
+    )
+    parser.add_argument(
+        "--output",
+        "-o",
+        help="Optional path to write the report (default: stdout)",
+    )
+    parser.add_argument(
+        "--fail-on",
+        choices=FAIL_ON_CHOICES,
+        help=(
+            f"Exit 1 when {subject} a model that is already shut down "
+            "(retired), also when its requests are answered by another model (rerouted), "
+            "or also when it is deprecated in any way (deprecated)"
+        ),
+    )
+    parser.add_argument(
+        "--fail-within",
+        type=_non_negative_days,
+        metavar="DAYS",
+        help="Exit 1 when a referenced model is shut down or will be within DAYS days",
+    )
+
+
 def _non_negative_days(raw: str) -> int:
     try:
         value = int(raw)
@@ -637,27 +686,65 @@ def _run_app_check(args: argparse.Namespace) -> int:
         print(f"error: unexpected analysis failure: {exc}", file=sys.stderr)
         return ENGINE_EXIT_CODE
 
-    rendered = render_app_report(extraction.report, args.format)
-    if args.output:
-        output_path = Path(args.output)
-        try:
-            output_path.write_text(rendered, encoding="utf-8")
-        except OSError as exc:
-            print(f"error: failed to write output: {exc}", file=sys.stderr)
-            return USAGE_EXIT_CODE
-    else:
-        sys.stdout.write(rendered)
+    if not _write_app_report(render_app_report(extraction.report, args.format), args.output):
+        return USAGE_EXIT_CODE
     return _app_gate_exit(extraction.report, policy)
 
 
-def _app_gate_exit(report: AppReport, policy: FailPolicy) -> int:
-    """Apply the opt-in failure policy. Explanations go to stderr."""
+def _write_app_report(rendered: str, output: str | None) -> bool:
+    """Write to a file or stdout. Explains a failed write and returns ``False``."""
+    if not output:
+        sys.stdout.write(rendered)
+        return True
+    try:
+        Path(output).write_text(rendered, encoding="utf-8")
+    except OSError as exc:
+        print(f"error: failed to write output: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+def _run_app_deps(args: argparse.Namespace) -> int:
+    policy = FailPolicy(fail_on=args.fail_on, fail_within=args.fail_within)
+    try:
+        report = inspect_dependencies(".", args.env)
+    except (AppPathError, AppCatalogError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return USAGE_EXIT_CODE
+    except Exception as exc:
+        print(f"error: unexpected analysis failure: {exc}", file=sys.stderr)
+        return ENGINE_EXIT_CODE
+    if not _write_app_report(render_deps_report(report, args.format), args.output):
+        return USAGE_EXIT_CODE
     if not policy.enabled:
         return 0
-    for notice in report.notices:
+    for item in report.unchecked:
+        if item.is_direct:
+            print(f"warning: {item.name} was not checked: {item.reason}", file=sys.stderr)
+    gap = None
+    if report.app_truncated:
+        gap = "the file limit was reached, so some of the app's imports were not read"
+    return _gate_exit(
+        report.notices,
+        matching_package_findings(report, policy, include_indirect=args.fail_include_indirect),
+        gap,
+    )
+
+
+def _app_gate_exit(report: AppReport, policy: FailPolicy) -> int:
+    """Apply the opt-in failure policy."""
+    if not policy.enabled:
+        return 0
+    return _gate_exit(report.notices, matching_findings(report, policy), blocking_gap(report))
+
+
+def _gate_exit(
+    notices: tuple[AppNotice, ...], matched: tuple[AppFinding, ...], gap: str | None
+) -> int:
+    """Exit code once a fail option is set. Explanations go to stderr."""
+    for notice in notices:
         if notice.code == NOTICE_CATALOG_OUTDATED:
             print(f"warning: {notice.message}", file=sys.stderr)
-    matched = matching_findings(report, policy)
     if matched:
         models = sorted({item.evidence.detected_value for item in matched})
         shown = ", ".join(repr(item) for item in models[:10])
@@ -667,7 +754,6 @@ def _app_gate_exit(report: AppReport, policy: FailPolicy) -> int:
             file=sys.stderr,
         )
         return FINDINGS_EXIT_CODE
-    gap = blocking_gap(report)
     if gap is not None:
         print(f"error: cannot confirm a pass: {gap}", file=sys.stderr)
         return USAGE_EXIT_CODE

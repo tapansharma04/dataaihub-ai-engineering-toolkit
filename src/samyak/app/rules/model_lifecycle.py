@@ -12,6 +12,7 @@ from datetime import UTC, date, datetime
 
 from samyak.app.catalog_view import CatalogView, Resolution
 from samyak.app.models import (
+    ACTIVE_USAGES,
     CATEGORY_MODEL,
     FINDING_MODEL_PROVIDER_AMBIGUOUS,
     FINDING_MODEL_REFERENCE_DEPRECATED,
@@ -31,6 +32,7 @@ from samyak.app.models import (
     MatchKind,
     ProviderBasis,
     Severity,
+    Usage,
     describe_days,
     sort_findings,
 )
@@ -234,9 +236,11 @@ def _lifecycle_finding(
             message += (
                 " The file path names another model host, which can set different retirement dates."
             )
-    if _is_bare_string(observation):
+    if observation.usage is Usage.TOKENIZER:
+        message += " The ID selects a tokenizer, which runs locally and keeps working."
+    elif observation.usage not in ACTIVE_USAGES and _is_bare_string(observation):
         message += (
-            " The ID appears as a plain string, such as a default or a list entry, "
+            " The ID appears as a plain string, such as a list entry, "
             "so check whether requests use it."
         )
     if reroute is not None:
@@ -283,6 +287,7 @@ def _lifecycle_finding(
             observation.expression if observation.resolution_source is not None else None
         ),
         path_context=classify_path(observation.location.path),
+        usage=observation.usage,
     )
 
 
@@ -321,7 +326,11 @@ def _is_shared_name(record: ModelRecord, resolution: Resolution) -> bool:
     """Whether the bare id also names open weights that other hosts can serve."""
     if resolution.provider_basis is ProviderBasis.MODEL_ID_PREFIX:
         return False
-    model_id = record.provider_model_id
+    return names_open_weights(record.provider_model_id)
+
+
+def names_open_weights(model_id: str) -> bool:
+    """Whether an id looks like published weights, such as ``org/model``."""
     if "/" in model_id:
         return not model_id.startswith("accounts/")
     return model_id.startswith(("gemma", "gpt-oss"))
@@ -386,6 +395,7 @@ def _unknown_finding(
             observation.expression if observation.resolution_source is not None else None
         ),
         path_context=classify_path(observation.location.path),
+        usage=observation.usage,
     )
 
 
@@ -424,6 +434,7 @@ def _ambiguous_finding(
             observation.expression if observation.resolution_source is not None else None
         ),
         path_context=classify_path(observation.location.path),
+        usage=observation.usage,
     )
 
 

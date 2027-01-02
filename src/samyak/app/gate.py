@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from samyak.app.deps import DepsReport
 from samyak.app.models import AppFinding, AppReport, Confidence, PathContext
 
 FAIL_ON_CHOICES = ("retired", "rerouted", "deprecated")
@@ -54,3 +55,16 @@ def blocking_gap(report: AppReport) -> str | None:
     if report.summary.truncated:
         return "the file limit was reached, so part of the project was not checked"
     return None
+
+
+def matching_package_findings(
+    report: DepsReport, policy: FailPolicy, *, include_indirect: bool
+) -> tuple[AppFinding, ...]:
+    """Package findings that fail the run. Only direct packages count by default."""
+    return tuple(
+        hit.finding
+        for package in report.packages
+        if package.is_direct or include_indirect
+        for hit in package.hits
+        if policy.matches(hit.finding)
+    )
