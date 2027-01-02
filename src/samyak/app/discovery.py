@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from samyak.app.errors import AppPathError
+from samyak.app.extractors.text_scan import ENV_EXTENSION, TEXT_EXTENSIONS
 from samyak.app.models import (
     NOTICE_ANALYSIS_TRUNCATED,
     NOTICE_FILE_SKIPPED_BINARY,
@@ -21,7 +22,7 @@ from samyak.app.models import (
     AppNotice,
 )
 
-ANALYZED_EXTENSIONS = frozenset({".py", ".json", ".toml"})
+ANALYZED_EXTENSIONS = frozenset({".py", ".json", ".toml"}) | TEXT_EXTENSIONS
 
 SKIP_DIR_NAMES = frozenset(
     {
@@ -127,8 +128,8 @@ def discover_project(
             relative = _relative_path(file_path, root)
             if not _include_file(file_path, root):
                 continue
-            extension = file_path.suffix.lower()
-            if extension not in ANALYZED_EXTENSIONS:
+            extension = _analyzed_extension(name)
+            if extension is None:
                 continue
             try:
                 size = file_path.stat().st_size
@@ -187,6 +188,19 @@ def discover_project(
         skipped_binary=skipped_binary,
         truncated=truncated,
     )
+
+
+def _analyzed_extension(name: str) -> str | None:
+    """Extension label for an analyzed file. `.env` and `.env.local` are both `.env`."""
+    lowered = name.lower()
+    if lowered.endswith((".min.js", ".min.mjs", ".min.cjs")):
+        return None
+    suffix = Path(lowered).suffix
+    if suffix in ANALYZED_EXTENSIONS:
+        return suffix
+    if lowered == ENV_EXTENSION or lowered.startswith(f"{ENV_EXTENSION}."):
+        return ENV_EXTENSION
+    return None
 
 
 def _walk(

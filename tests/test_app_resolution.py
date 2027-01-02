@@ -22,6 +22,7 @@ from samyak.app.models import (
     NOTICE_MODEL_LIFECYCLE_CONFLICT,
     NOTICE_MODEL_REFERENCE_UNCHECKED,
     NOTICE_PROVIDER_NOT_IN_CATALOG,
+    ApplicationIdentityState,
     CatalogContext,
     MatchKind,
     Severity,
@@ -250,11 +251,11 @@ def test_exact_match_deprecated_and_retired(tmp_path: Path) -> None:
     extraction = extract_application(project)
     findings = extraction.report.findings
     assert [item.code for item in findings] == [
-        FINDING_MODEL_REFERENCE_DEPRECATED,
         FINDING_MODEL_REFERENCE_RETIRED,
+        FINDING_MODEL_REFERENCE_DEPRECATED,
     ]
-    assert [item.evidence.path for item in findings] == ["a.py", "z.py"]
-    deprecated, retired = findings
+    assert [item.evidence.path for item in findings] == ["z.py", "a.py"]
+    retired, deprecated = findings
     assert deprecated.severity is Severity.MEDIUM
     assert retired.severity is Severity.HIGH
     assert deprecated.confidence is DetectorConfidence.HIGH
@@ -311,25 +312,23 @@ def test_provider_less_zero_matches_is_notice_not_per_occurrence(tmp_path: Path)
     assert extraction.report.findings == ()
 
 
-def test_provider_less_unique_match_is_candidate_not_lifecycle(tmp_path: Path) -> None:
-    _save_catalog(_model("unique-retired", lifecycle=_known(LifecycleState.RETIRED)))
-    project = make_project(tmp_path, {"bot.py": _plain_source("unique-retired")})
+def test_provider_less_unique_active_match_is_candidate_notice(tmp_path: Path) -> None:
+    _save_catalog(_model("unique-active", lifecycle=_known(LifecycleState.ACTIVE)))
+    project = make_project(tmp_path, {"bot.py": _plain_source("unique-active")})
     extraction = extract_application(project)
-    assert NOTICE_MODEL_CATALOG_CANDIDATE in _notice_codes(extraction)
     assert extraction.report.findings == ()
     candidate = next(
         item for item in extraction.report.notices if item.code == NOTICE_MODEL_CATALOG_CANDIDATE
     )
-    assert "openai:unique-retired" in candidate.message
-    assert "unique-retired" in candidate.message
+    assert "openai:unique-active" in candidate.message
 
 
-def test_json_unique_match_does_not_create_lifecycle_finding(tmp_path: Path) -> None:
+def test_json_unique_match_has_no_invented_line(tmp_path: Path) -> None:
     _save_catalog(_model("cfg-retired", lifecycle=_known(LifecycleState.RETIRED)))
     project = make_project(tmp_path, {"cfg.json": '{"llm": {"model": "cfg-retired"}}\n'})
     extraction = extract_application(project)
-    assert extraction.report.findings == ()
-    assert NOTICE_MODEL_CATALOG_CANDIDATE in _notice_codes(extraction)
+    assert _finding_codes(extraction) == [FINDING_MODEL_REFERENCE_RETIRED]
+    assert NOTICE_MODEL_CATALOG_CANDIDATE not in _notice_codes(extraction)
     refs = [
         item for item in extraction.observations if item.kind is ObservationKind.MODEL_REFERENCE
     ]
@@ -480,8 +479,12 @@ def test_anthropic_import_does_not_steal_openai_catalog_hit(tmp_path: Path) -> N
     )
     project = make_project(tmp_path, {"bot.py": _anthropic_source("gpt-retired")})
     extraction = extract_application(project)
-    assert _finding_codes(extraction) == [FINDING_MODEL_REFERENCE_UNKNOWN]
-    assert FINDING_MODEL_REFERENCE_RETIRED not in _finding_codes(extraction)
+    (finding,) = extraction.report.findings
+    assert finding.code == FINDING_MODEL_REFERENCE_RETIRED
+    assert finding.confidence is DetectorConfidence.LOW
+    (dependency,) = extraction.report.inventory.dependencies
+    assert dependency.application_identity is ApplicationIdentityState.CANDIDATE
+    assert dependency.provider_id is None and dependency.samyak_id is None
 
 
 def test_same_file_constant_creates_lifecycle_finding(tmp_path: Path) -> None:
@@ -561,7 +564,16 @@ def test_catalog_view_resolution_branches() -> None:
     assert unknown.match_kind is MatchKind.NOT_IN_CATALOG
     assert unknown.source_provider_id == "openai"
 
-    missing_provider = view.resolve(ref("only-openai", "google"))
+    other_provider = view.resolve(ref("only-openai", "google"))
+    assert other_provider is not None
+    assert other_provider.match_kind is MatchKind.MODEL_ID_UNIQUE
+    assert other_provider.source_provider_id == "google"
+    assert other_provider.record is None
+    shared = view.resolve(ref("shared", "openai"))
+    assert shared is not None
+    assert shared.match_kind is MatchKind.NOT_IN_CATALOG
+
+    missing_provider = view.resolve(ref("missing", "google"))
     assert missing_provider is not None
     assert missing_provider.match_kind is MatchKind.PROVIDER_NOT_IN_CATALOG
 

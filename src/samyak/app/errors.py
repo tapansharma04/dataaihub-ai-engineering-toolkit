@@ -5,6 +5,7 @@ Not part of the public Samyak API.
 
 from __future__ import annotations
 
+FINDINGS_EXIT_CODE = 1
 USAGE_EXIT_CODE = 2
 ENGINE_EXIT_CODE = 3
 

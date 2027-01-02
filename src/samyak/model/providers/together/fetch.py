@@ -27,6 +27,7 @@ from samyak.model.providers.together.adapter import catalog_from_together_source
 from samyak.model.providers.together.errors import (
     TogetherAdapterError,
     TogetherFetchError,
+    TogetherLayoutError,
     TogetherParseError,
 )
 from samyak.model.providers.together.parse import parse_together_sources
@@ -180,6 +181,11 @@ def refresh_together_catalog(
         note_captured(diagnostics, PROVIDER_ID, page)
         try:
             parse_together_sources((page,))
+        except TogetherLayoutError as exc:
+            note_failure(diagnostics, PROVIDER_ID, descriptor.source_id, descriptor.url, exc)
+            return TogetherRefreshResult(
+                ok=False, catalog=None, error=str(exc), notices=(), partial=False
+            )
         except (TogetherParseError, TogetherAdapterError) as exc:
             if _empty_optional_document(descriptor, exc):
                 captured.append(page)

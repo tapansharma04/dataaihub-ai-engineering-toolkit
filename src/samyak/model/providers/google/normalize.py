@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Any
 
@@ -25,6 +25,7 @@ from samyak.model.facts import (
     LifecycleState,
     Modality,
     Provenance,
+    Reroute,
     SourceKind,
     validate_timestamp,
 )
@@ -140,6 +141,10 @@ def _record_for(
     )
     fallback = _fallback_observation(group, page_present=page_present)
     lifecycle_group = _observations_for_lifecycle_fields(group)
+    rerouting = _rerouting_fact(group, identity, verified_at)
+    if rerouting.status is FactStatus.KNOWN:
+        # The endpoint still answers, so no document's "shut down" wording applies.
+        lifecycle_group = tuple(_as_rerouted(item) for item in lifecycle_group)
 
     display_name = _merge(group, lambda item: item.display_name, verified_at, fallback)
     family = _merge(
@@ -172,6 +177,12 @@ def _record_for(
         fallback,
         field="replacement",
     )
+    if rerouting.status is FactStatus.KNOWN and rerouting.value is not None:
+        replacement = Fact(
+            status=FactStatus.KNOWN,
+            value=(rerouting.value.target,),
+            provenance=rerouting.provenance,
+        )
     context_window = _merge(
         group,
         lambda item: _context_window(
@@ -350,6 +361,7 @@ def _record_for(
         deprecated_at=deprecated_at,
         retirement_at=retirement_at,
         replacement=replacement,
+        rerouting=rerouting,
         context_window=context_window,
         max_input_tokens=max_input,
         max_output_tokens=max_output,
@@ -380,6 +392,8 @@ class _DeprecationEvent:
             item.deprecated_at,
             item.retirement_at,
             item.replacements,
+            item.rerouted_to,
+            item.rerouted_from,
         )
 
 
@@ -465,6 +479,39 @@ def _merged_resolves_to(group: Sequence[GoogleModelObservation], verified_at: st
     if fact.status is FactStatus.KNOWN and isinstance(fact.value, str):
         return fact.value
     return None
+
+
+def _rerouting_fact(
+    group: Sequence[GoogleModelObservation], identity: ModelIdentity, verified_at: str
+) -> Fact[Reroute]:
+    """Merge stated reroutes. Only a page that gives the same target adds a date."""
+    stated = [item for item in group if item.rerouted_to not in (None, identity.provider_model_id)]
+    dates: dict[str, str] = {}
+    for item in sorted(stated, key=lambda item: -_SOURCE_RANK[item.source.source_type]):
+        if item.rerouted_to is not None and item.rerouted_from is not None:
+            dates.setdefault(item.rerouted_to, item.rerouted_from)
+    if not stated:
+        return Fact(status=FactStatus.NOT_VERIFIED)
+
+    def value(item: GoogleModelObservation) -> Reroute | None:
+        if item.rerouted_to is None or item.rerouted_to == identity.provider_model_id:
+            return None
+        return Reroute(
+            target=ModelIdentity(provider_id=PROVIDER_ID, provider_model_id=item.rerouted_to),
+            effective_from=dates.get(item.rerouted_to),
+        )
+
+    return _merge(stated, value, verified_at, stated[0])
+
+
+def _as_rerouted(item: GoogleModelObservation) -> GoogleModelObservation:
+    if item.lifecycle is not GoogleLifecycle.RETIRED and item.retirement_at is None:
+        return item
+    return replace(
+        item,
+        lifecycle=GoogleLifecycle.DEPRECATED if item.lifecycle is not None else None,
+        retirement_at=None,
+    )
 
 
 def _lifecycle_fact(

@@ -28,6 +28,7 @@ from urllib.parse import urlparse
 from samyak.model.identity import IdentityKind
 from samyak.model.markdown import (
     code_spans,
+    has_unread_table,
     normalize_heading,
     pipe_tables,
     split_sections,
@@ -349,7 +350,34 @@ def _parse_changelog(source: CapturedSource) -> tuple[FireworksModelObservation,
     observations: list[FireworksModelObservation] = []
     for event, listing in _changelog_event_blocks(source.body):
         observations.extend(_changelog_event_observations(event, source=ref, listing=listing))
+    _require_readable_changelog_tables(
+        source.body, {item.provider_model_id for item in observations}
+    )
     return _dedupe_changelog_events(observations)
+
+
+def _require_readable_changelog_tables(markdown: str, known: set[str]) -> None:
+    """Fail when a deprecation notice has a table and no model was read from the notice."""
+    parents: list[tuple[int, bool, str]] = []
+    for section in split_sections(markdown):
+        while parents and parents[-1][0] >= section.level:
+            parents.pop()
+        announces = (
+            "deprecat" in normalize_heading(section.title)
+            or _changelog_lifecycle(section.body)[0] is not None
+        )
+        inherited = bool(parents) and parents[-1][1] and _changelog_child_is_relevant(section.title)
+        title = parents[-1][2] if inherited and parents else section.title
+        parents.append((section.level, announces or inherited, title))
+        if not (announces or inherited):
+            continue
+        if not pipe_tables(section.body) and not has_unread_table(section.body):
+            continue
+        if not known.intersection(_changelog_model_ids(section.body)):
+            raise FireworksParseError(
+                f'Fireworks changelog section "{title}" has a table '
+                "but no model could be read from it"
+            )
 
 
 def _changelog_event_blocks(markdown: str) -> tuple[tuple[str, str], ...]:

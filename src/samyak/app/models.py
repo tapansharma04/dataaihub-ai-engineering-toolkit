@@ -21,15 +21,19 @@ NOTICE_FILE_SKIPPED_BINARY = "FILE_SKIPPED_BINARY"
 NOTICE_FILE_PARSE_FAILED = "FILE_PARSE_FAILED"
 NOTICE_CATALOG_ABSENT = "CATALOG_ABSENT"
 NOTICE_CATALOG_STALE = "CATALOG_STALE"
+NOTICE_CATALOG_OUTDATED = "CATALOG_OUTDATED"
 NOTICE_CATALOG_UNREADABLE = "CATALOG_UNREADABLE"
 NOTICE_CATALOG_SCHEMA = "CATALOG_SCHEMA"
 NOTICE_PROVIDER_NOT_IN_CATALOG = "PROVIDER_NOT_IN_CATALOG"
+NOTICE_MODEL_ON_OTHER_HOST = "MODEL_ON_OTHER_HOST"
 NOTICE_MODEL_REFERENCE_UNCHECKED = "MODEL_REFERENCE_UNCHECKED"
 NOTICE_MODEL_CATALOG_CANDIDATE = "MODEL_CATALOG_CANDIDATE"
+NOTICE_MODEL_PLACEHOLDER_IGNORED = "MODEL_PLACEHOLDER_IGNORED"
 NOTICE_MODEL_LIFECYCLE_CONFLICT = "MODEL_LIFECYCLE_CONFLICT"
 
 FINDING_MODEL_REFERENCE_DEPRECATED = "MODEL_REFERENCE_DEPRECATED"
 FINDING_MODEL_REFERENCE_RETIRED = "MODEL_REFERENCE_RETIRED"
+FINDING_MODEL_REFERENCE_REROUTED = "MODEL_REFERENCE_REROUTED"
 FINDING_MODEL_REFERENCE_UNKNOWN = "MODEL_REFERENCE_UNKNOWN"
 FINDING_MODEL_PROVIDER_AMBIGUOUS = "MODEL_PROVIDER_AMBIGUOUS"
 CATEGORY_MODEL = "model"
@@ -50,6 +54,23 @@ class Confidence(StrEnum):
     HIGH = "high"
     MEDIUM = "medium"
     LOW = "low"
+
+
+class PathContext(StrEnum):
+    """What a file is for, judged from its path only."""
+
+    APPLICATION = "application"
+    EXAMPLE = "example"
+    TEST = "test"
+    DOCUMENTATION = "documentation"
+
+
+class ProviderBasis(StrEnum):
+    """Why a finding names a provider. Only ``source`` establishes one."""
+
+    SOURCE = "source"
+    MODEL_ID = "model_id"
+    MODEL_ID_PREFIX = "model_id_prefix"
 
 
 class MatchKind(StrEnum):
@@ -77,6 +98,7 @@ class EvidenceType(StrEnum):
     PYTHON_CONSTANT = "python_constant"
     JSON_VALUE = "json_value"
     TOML_VALUE = "toml_value"
+    TEXT_MATCH = "text_match"
 
 
 class ApplicationIdentityState(StrEnum):
@@ -125,14 +147,24 @@ class UnboundReason(StrEnum):
     DYNAMIC_SUBSCRIPT = "dynamic_subscript"
 
 
+def describe_days(days: int) -> str:
+    """`13 days left`, `today`, or `2 days ago`."""
+    if days == 0:
+        return "today"
+    count = abs(days)
+    unit = "day" if count == 1 else "days"
+    return f"{count} {unit} left" if days > 0 else f"{count} {unit} ago"
+
+
 @dataclass(frozen=True, slots=True)
 class AppConfig:
     """Deterministic first-pass bounds. Not a user questionnaire."""
 
     max_file_bytes: int = 1_048_576
     nul_probe_bytes: int = 8_192
-    max_analyzed_files: int = 10_000
+    max_analyzed_files: int = 50_000
     max_notices_per_code: int = 50
+    catalog_max_age_days: int = 14
 
     def __post_init__(self) -> None:
         for name in (
@@ -140,6 +172,7 @@ class AppConfig:
             "nul_probe_bytes",
             "max_analyzed_files",
             "max_notices_per_code",
+            "catalog_max_age_days",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -151,6 +184,7 @@ class AppConfig:
             "nul_probe_bytes": self.nul_probe_bytes,
             "max_analyzed_files": self.max_analyzed_files,
             "max_notices_per_code": self.max_notices_per_code,
+            "catalog_max_age_days": self.catalog_max_age_days,
         }
 
 
@@ -184,8 +218,10 @@ class CatalogEvidence:
 
     ``samyak_id`` is set only for source-established exact matches.
     ``provider_id`` is copied from source evidence when established, never from
-    overlay uniqueness. ``lifecycle_status`` is omitted on candidate, unknown,
-    and ambiguous rows. Catalog ``fact_confidence`` is source-class confidence,
+    overlay uniqueness. When a lifecycle finding rests on the model id alone,
+    the provider is in ``inferred_provider_id`` and the record in
+    ``candidate_samyak_ids``. ``lifecycle_status`` is omitted on unknown and
+    ambiguous rows. Catalog ``fact_confidence`` is source-class confidence,
     not detector ``Confidence``.
     """
 
@@ -203,6 +239,13 @@ class CatalogEvidence:
     source_id: str | None = None
     source_url: str | None = None
     resolves_to_samyak_id: str | None = None
+    provider_basis: ProviderBasis | None = None
+    inferred_provider_id: str | None = None
+    retirement_date: str | None = None
+    days_until_retirement: int | None = None
+    rerouted_to_samyak_id: str | None = None
+    rerouted_from: str | None = None
+    rerouting_in_effect: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -234,7 +277,39 @@ class CatalogEvidence:
             payload["source_url"] = self.source_url
         if self.resolves_to_samyak_id is not None:
             payload["resolves_to_samyak_id"] = self.resolves_to_samyak_id
+        if self.provider_basis is not None:
+            payload["provider_basis"] = self.provider_basis.value
+        if self.inferred_provider_id is not None:
+            payload["inferred_provider_id"] = self.inferred_provider_id
+        if self.retirement_date is not None:
+            payload["retirement_date"] = self.retirement_date
+        if self.days_until_retirement is not None:
+            payload["days_until_retirement"] = self.days_until_retirement
+        if self.rerouted_to_samyak_id is not None:
+            payload["rerouting"] = {
+                "samyak_id": self.rerouted_to_samyak_id,
+                "effective_from": self.rerouted_from,
+                "in_effect": self.rerouting_in_effect,
+            }
         return payload
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderDataAge:
+    """When one provider's saved records were last verified, in whole days."""
+
+    provider_id: str
+    last_verified_at: str
+    age_days: int
+    outdated: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "provider_id": self.provider_id,
+            "last_verified_at": self.last_verified_at,
+            "age_days": self.age_days,
+            "outdated": self.outdated,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +321,7 @@ class CatalogContext:
     generated_at: str | None = None
     overlay: str | None = None
     providers: tuple[str, ...] = ()
+    provider_ages: tuple[ProviderDataAge, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         if not self.present:
@@ -258,6 +334,7 @@ class CatalogContext:
                 "overlay": self.overlay,
             },
             "providers": list(self.providers),
+            "provider_ages": [item.to_dict() for item in self.provider_ages],
         }
 
 
@@ -289,6 +366,40 @@ class AppFinding:
     catalog_evidence: CatalogEvidence | None = None
     resolution_source: SourceLocation | None = None
     reference_expression: str | None = None
+    path_context: PathContext = PathContext.APPLICATION
+
+    @property
+    def is_lifecycle(self) -> bool:
+        return self.code in {
+            FINDING_MODEL_REFERENCE_DEPRECATED,
+            FINDING_MODEL_REFERENCE_RETIRED,
+            FINDING_MODEL_REFERENCE_REROUTED,
+        }
+
+    @property
+    def is_rerouted(self) -> bool:
+        """Another model already answers these requests. Calls still work."""
+        evidence = self.catalog_evidence
+        return (
+            self.code == FINDING_MODEL_REFERENCE_REROUTED
+            and evidence is not None
+            and evidence.rerouting_in_effect
+        )
+
+    @property
+    def days_until_retirement(self) -> int | None:
+        evidence = self.catalog_evidence
+        return None if evidence is None else evidence.days_until_retirement
+
+    @property
+    def is_shut_down(self) -> bool:
+        """Recorded as retired, or deprecated with a retirement date that has arrived."""
+        if self.code == FINDING_MODEL_REFERENCE_RETIRED:
+            return True
+        if self.code == FINDING_MODEL_REFERENCE_REROUTED:
+            return False
+        days = self.days_until_retirement
+        return self.is_lifecycle and days is not None and days <= 0
 
     @property
     def instance_key(self) -> str:
@@ -308,6 +419,7 @@ class AppFinding:
             "message": self.message,
             "why_it_matters": self.why_it_matters,
             "recommendation": self.recommendation,
+            "path_context": self.path_context.value,
             "evidence": self.evidence.to_dict(),
         }
         if self.catalog_evidence is not None:
@@ -320,9 +432,20 @@ class AppFinding:
 
 
 def finding_sort_key(finding: AppFinding) -> tuple[object, ...]:
-    """Deterministic order: path, then line when present, then code."""
+    """Most urgent first: application code, then shut down, rerouted, and soonest shutdown.
+
+    Unknown and ambiguous rows come last. Ties fall back to path and line.
+    """
     location = finding.evidence
+    days = finding.days_until_retirement
     return (
+        not finding.is_lifecycle,
+        finding.path_context is not PathContext.APPLICATION,
+        finding.confidence is Confidence.LOW,
+        not finding.is_shut_down,
+        not finding.is_rerouted,
+        days is None,
+        days if days is not None else 0,
         location.path,
         location.line_start is None,
         location.line_start if location.line_start is not None else 0,

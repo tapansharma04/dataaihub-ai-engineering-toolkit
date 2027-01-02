@@ -62,6 +62,8 @@ include = [
   "/src/samyak",
   "/tests",
   "/examples",
+  "/action.yml",
+  "/action",
   "/README.md",
   "/LICENSE",
 ]

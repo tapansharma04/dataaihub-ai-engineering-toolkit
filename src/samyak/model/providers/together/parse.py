@@ -23,8 +23,15 @@ from collections import defaultdict
 from collections.abc import Sequence
 from datetime import date
 
-from samyak.model.markdown import code_spans, normalize_heading, pipe_tables, split_sections
-from samyak.model.providers.together.errors import TogetherParseError
+from samyak.model.markdown import (
+    MarkdownSection,
+    code_spans,
+    has_unread_table,
+    normalize_heading,
+    pipe_tables,
+    split_sections,
+)
+from samyak.model.providers.together.errors import TogetherLayoutError, TogetherParseError
 from samyak.model.providers.together.observations import (
     TogetherLifecycle,
     TogetherModelObservation,
@@ -350,12 +357,21 @@ def _parse_deprecations(source: CapturedSource) -> tuple[TogetherModelObservatio
     ref = _source_ref(source)
     observations: list[TogetherModelObservation] = []
     listing = "schedule"
+    recognized_level: int | None = None
     for section in split_sections(source.body):
         heading = normalize_heading(section.title)
+        if heading.startswith(("scheduled", "inference")) or "history" in heading:
+            recognized_level = min(recognized_level or section.level, section.level)
+        elif "redirect" in heading:
+            recognized_level = section.level
+        elif recognized_level is not None and section.level <= recognized_level:
+            recognized_level = None
         if heading.startswith("scheduled"):
             listing = "current"
         elif "history" in heading or heading.startswith("inference"):
             listing = "past"
+        if recognized_level is not None:
+            _require_readable_tables(section, source=ref, document="deprecations")
         observations.extend(_redirect_observations(section.body, source=ref))
         observations.extend(
             _deprecation_table_observations(section.body, source=ref, listing=listing)
@@ -363,69 +379,106 @@ def _parse_deprecations(source: CapturedSource) -> tuple[TogetherModelObservatio
     return tuple(observations)
 
 
+def _require_readable_tables(
+    section: MarkdownSection, *, source: TogetherSourceRef, document: str
+) -> None:
+    """Fail when a deprecation section has a table that yields no model."""
+    title = section.title or "Deprecations"
+    if has_unread_table(section.body):
+        raise TogetherLayoutError(document, title)
+    for table in pipe_tables(section.body):
+        if document == "changelog" and _names_redirected_models(table):
+            continue
+        if not (
+            _redirect_table_observations(table, source=source)
+            or _removal_table_observations(table, source=source, listing="current")
+        ):
+            raise TogetherLayoutError(document, title)
+
+
+def _names_redirected_models(table: tuple[dict[str, str], ...]) -> bool:
+    """Whether the known redirect columns are filled in.
+
+    Older changelog entries use display names there, which are not API model ids.
+    """
+    columns = {_header_key(key): key for key in table[0]}
+    wanted = [columns.get("original model"), columns.get("redirects to")]
+    return any(all(key is not None and row.get(key) for key in wanted) for row in table)
+
+
 def _redirect_observations(
     body: str, *, source: TogetherSourceRef
 ) -> tuple[TogetherModelObservation, ...]:
+    return tuple(
+        item
+        for table in pipe_tables(body)
+        for item in _redirect_table_observations(table, source=source)
+    )
+
+
+def _redirect_table_observations(
+    table: tuple[dict[str, str], ...], *, source: TogetherSourceRef
+) -> tuple[TogetherModelObservation, ...]:
     observations: list[TogetherModelObservation] = []
-    for table in pipe_tables(body):
-        if not table:
+    columns = {_header_key(key): key for key in table[0]}
+    original_key = columns.get("original model")
+    target_key = columns.get("redirects to")
+    if original_key is None or target_key is None:
+        return ()
+    for row in table:
+        original = _first_model_id(row.get(original_key, ""))
+        target = _first_model_id(row.get(target_key, ""))
+        if original is None or target is None or original == target:
             continue
-        columns = {_header_key(key): key for key in table[0]}
-        original_key = columns.get("original model")
-        target_key = columns.get("redirects to")
-        if original_key is None or target_key is None:
-            continue
-        for row in table:
-            original = _first_model_id(row.get(original_key, ""))
-            target = _first_model_id(row.get(target_key, ""))
-            if original is None or target is None or original == target:
-                continue
-            observations.append(
-                TogetherModelObservation(
-                    provider_model_id=original,
-                    source=source,
-                    deprecation_listing="current",
-                    replacements=(target,),
-                )
+        observations.append(
+            TogetherModelObservation(
+                provider_model_id=original,
+                source=source,
+                deprecation_listing="current",
+                replacements=(target,),
             )
+        )
     return tuple(observations)
 
 
 def _deprecation_table_observations(
     body: str, *, source: TogetherSourceRef, listing: str
 ) -> tuple[TogetherModelObservation, ...]:
+    return tuple(
+        item
+        for table in pipe_tables(body)
+        for item in _removal_table_observations(table, source=source, listing=listing)
+    )
+
+
+def _removal_table_observations(
+    table: tuple[dict[str, str], ...], *, source: TogetherSourceRef, listing: str
+) -> tuple[TogetherModelObservation, ...]:
     observations: list[TogetherModelObservation] = []
-    for table in pipe_tables(body):
-        if not table:
+    columns = {_header_key(key): key for key in table[0]}
+    model_key = columns.get("model")
+    date_key = columns.get("removal date")
+    replacement_key = columns.get("recommended replacement")
+    if model_key is None or date_key is None:
+        return ()
+    retired = listing == "past"
+    for row in table:
+        model_id = _first_model_id(row.get(model_key, ""))
+        if model_id is None:
             continue
-        columns = {_header_key(key): key for key in table[0]}
-        model_key = columns.get("model")
-        date_key = columns.get("removal date")
-        replacement_key = columns.get("recommended replacement")
-        if model_key is None:
-            continue
-        retired = listing == "past"
-        for row in table:
-            model_id = _first_model_id(row.get(model_key, ""))
-            if model_id is None:
-                continue
-            removal = _parse_iso_date(row.get(date_key, "")) if date_key else None
-            replacement = _first_model_id(row.get(replacement_key, "")) if replacement_key else None
-            observations.append(
-                TogetherModelObservation(
-                    provider_model_id=model_id,
-                    source=source,
-                    lifecycle=(
-                        TogetherLifecycle.RETIRED if retired else TogetherLifecycle.DEPRECATED
-                    ),
-                    deprecation_listing=listing,
-                    retirement_at=removal,
-                    replacements=(
-                        (replacement,) if replacement and replacement != model_id else None
-                    ),
-                    api_access=not retired,
-                )
+        removal = _parse_iso_date(row.get(date_key, ""))
+        replacement = _first_model_id(row.get(replacement_key, "")) if replacement_key else None
+        observations.append(
+            TogetherModelObservation(
+                provider_model_id=model_id,
+                source=source,
+                lifecycle=(TogetherLifecycle.RETIRED if retired else TogetherLifecycle.DEPRECATED),
+                deprecation_listing=listing,
+                retirement_at=removal,
+                replacements=((replacement,) if replacement and replacement != model_id else None),
+                api_access=not retired,
             )
+        )
     return tuple(observations)
 
 
@@ -438,6 +491,8 @@ def _parse_changelog(source: CapturedSource) -> tuple[TogetherModelObservation, 
         heading = normalize_heading(section.title)
         if _skip_changelog_catalogue_section(heading):
             continue
+        if "redirect" in heading or "deprecat" in heading:
+            _require_readable_tables(section, source=ref, document="changelog")
         if "redirect" in heading:
             observations.extend(_redirect_observations(section.body, source=ref))
             continue

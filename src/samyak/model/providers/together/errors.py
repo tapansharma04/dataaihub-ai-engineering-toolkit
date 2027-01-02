@@ -18,5 +18,18 @@ class TogetherParseError(TogetherAdapterError):
     """
 
 
+class TogetherLayoutError(TogetherParseError):
+    """A deprecation section has a table, but no model could be read from it.
+
+    Unlike other failures on an optional page, this one fails the refresh: the
+    page was retrieved, and dropping it would hide lifecycle evidence.
+    """
+
+    def __init__(self, document: str, title: str) -> None:
+        super().__init__(
+            f'Together {document} section "{title}" has a table but no model could be read from it'
+        )
+
+
 class TogetherFetchError(TogetherAdapterError):
     """Official Together documentation could not be retrieved or captured."""

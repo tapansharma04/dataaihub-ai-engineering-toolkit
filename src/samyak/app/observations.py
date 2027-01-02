@@ -34,7 +34,8 @@ class Observation:
     ``provider_id`` is source evidence only (same-file SDK import or client
     base URL). It is never filled from a model catalog. ``unbound_reason`` / ``expression``
     apply only to ``ai_operation`` rows; they are not model ids. ``operation_kind`` is set
-    only on AI operations (currently ``model_inference``).
+    only on AI operations (currently ``model_inference``). ``possible_host`` names
+    another service the same file calls, when it is not proven to serve this model.
     """
 
     kind: ObservationKind
@@ -46,6 +47,7 @@ class Observation:
     operation_kind: AiOperationKind | None = None
     resolution_method: ResolutionMethod | None = None
     resolution_source: SourceLocation | None = None
+    possible_host: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -65,6 +67,8 @@ class Observation:
             payload["resolution_method"] = self.resolution_method.value
         if self.resolution_source is not None:
             payload["resolution_source"] = self.resolution_source.to_dict()
+        if self.possible_host is not None:
+            payload["possible_host"] = self.possible_host
         return payload
 
 

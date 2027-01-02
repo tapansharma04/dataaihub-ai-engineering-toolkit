@@ -125,7 +125,7 @@ def test_current_deprecations_affected_model_column_and_bold_dates() -> None:
 
 
 def test_affected_model_column_without_documented_model_ids_fails_closed() -> None:
-    with pytest.raises(OpenAIParseError, match="did not list any models"):
+    with pytest.raises(OpenAIParseError, match="Upcoming deprecations"):
         parse_openai_sources(
             (
                 _source(

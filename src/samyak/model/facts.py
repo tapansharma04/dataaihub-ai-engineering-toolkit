@@ -146,6 +146,27 @@ class ContextWindow:
 
 
 @dataclass(frozen=True, slots=True)
+class Reroute:
+    """A provider's statement that it answers requests for one model with another.
+
+    Calls keep working, so this is not a retirement. ``effective_from`` is the
+    stated start date, or ``None`` when the provider gives none.
+    """
+
+    target: ModelIdentity
+    effective_from: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.target, ModelIdentity):
+            raise CatalogValidationError("rerouting target must be a ModelIdentity")
+        if self.effective_from is not None:
+            validate_iso_date("rerouting effective_from", self.effective_from)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"target": self.target.to_dict(), "effective_from": self.effective_from}
+
+
+@dataclass(frozen=True, slots=True)
 class FactClaim[T]:
     """One source's asserted value for a field, with that source's provenance."""
 

@@ -366,7 +366,9 @@ def test_current_ai_studio_html_headings_keep_lifecycle_scopes() -> None:
     # prose after "shut down" must not retire the recommended model.
     assert models["google:lyria-4"].lifecycle.value is LifecycleState.ACTIVE
     # Listed under "### Deprecated models {#gemini-4-deprecated-models}".
-    assert models["google:gemini-4-argon"].lifecycle.value is LifecycleState.RETIRED
+    assert models["google:imagen-4.0-generate-001"].lifecycle.value is LifecycleState.RETIRED
+    # Listed there too, but the page says requests are routed to another model.
+    assert models["google:gemini-4-argon"].lifecycle.value is LifecycleState.DEPRECATED
     assert len(models) >= 90
 
 

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 _HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)\s*$")
 _LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _CODE = re.compile(r"`([^`]+)`")
+_OTHER_TABLE = re.compile(r"<table\b|\{%\s*table\b", re.IGNORECASE)
+_TABLE_DELIMITER = re.compile(r"^:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+$")
 _BULLET = re.compile(r"^[-*][ \t]+(.+)$")
 _TRAILING_FOOTNOTE = re.compile(
     r"(?:"
@@ -136,6 +138,25 @@ def pipe_tables(text: str) -> tuple[tuple[dict[str, str], ...], ...]:
         if parsed:
             tables.append(parsed)
     return tuple(tables)
+
+
+def has_unread_table(text: str) -> bool:
+    """Return whether text holds a table, or table rows, that ``pipe_tables`` skips.
+
+    A provider can change how it writes a table. Skipping it silently would make
+    missing lifecycle evidence look like a successful read.
+    """
+    if _OTHER_TABLE.search(text):
+        return True
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if _is_table_row(line):
+            continue
+        if line.startswith("|") and line.count("|") >= 2:
+            return True
+        if _TABLE_DELIMITER.match(line.strip("|").strip()) and "|" in line:
+            return True
+    return False
 
 
 def _is_table_row(line: str) -> bool:

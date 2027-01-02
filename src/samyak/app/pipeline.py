@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +13,11 @@ from samyak.app.catalog_view import load_catalog_view
 from samyak.app.discovery import DiscoveredAppFile, discover_project, validate_project_root
 from samyak.app.extractors.json_config import extract_json_observations
 from samyak.app.extractors.python_ast import extract_python_observations
+from samyak.app.extractors.text_scan import (
+    TEXT_EXTENSIONS,
+    KnownModelId,
+    extract_text_observations,
+)
 from samyak.app.extractors.toml_config import extract_toml_observations
 from samyak.app.inventory import build_inventory
 from samyak.app.models import (
@@ -43,16 +50,24 @@ class AppExtraction:
 def extract_application(
     project_path: str | Path,
     config: AppConfig | None = None,
+    *,
+    now: datetime | None = None,
 ) -> AppExtraction:
     """Discover a project tree, extract observations, and apply lifecycle rules.
 
     Loads the local Model Intelligence overlay read-only. Does not refresh the
     catalog, call provider adapters, or use the network. One file is read at a
-    time; source text is not retained.
+    time; source text is not retained. ``now`` fixes the clock used for days
+    remaining and catalog age.
     """
     cfg = config or AppConfig()
     root = validate_project_root(Path(project_path))
+    clock = now or datetime.now(UTC)
     discovery = discover_project(root, cfg)
+    view, catalog_context, catalog_notices = load_catalog_view(
+        now=clock, max_age_days=cfg.catalog_max_age_days
+    )
+    known = None if view is None else view.is_known_model_id
 
     observations: list[Observation] = []
     notices = list(discovery.notices)
@@ -62,8 +77,15 @@ def extract_application(
 
     for item in discovery.files:
         try:
-            extracted = _extract_file(item)
-        except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as exc:
+            extracted = _extract_file(item, known)
+        except (
+            OSError,
+            UnicodeDecodeError,
+            SyntaxError,
+            ValueError,
+            RecursionError,
+            MemoryError,
+        ) as exc:
             parse_failures += 1
             if parse_notices < cfg.max_notices_per_code:
                 notices.append(_parse_notice(item.relative_path, exc))
@@ -73,12 +95,12 @@ def extract_application(
         analyzed_by_ext[item.extension] = analyzed_by_ext.get(item.extension, 0) + 1
 
     ordered = sort_observations(observations)
-    view, catalog_context, catalog_notices = load_catalog_view()
     notices.extend(catalog_notices)
     findings, rule_notices = apply_model_lifecycle(
         ordered,
         view,
         max_notices_per_code=cfg.max_notices_per_code,
+        today=clock.astimezone(UTC).date(),
     )
     notices.extend(rule_notices)
     notices.sort(key=lambda item: (item.code, item.path or "", item.message))
@@ -107,17 +129,23 @@ def extract_application(
     return AppExtraction(report=report, observations=ordered)
 
 
-def _extract_file(item: DiscoveredAppFile) -> tuple[Observation, ...]:
+def _extract_file(item: DiscoveredAppFile, known: KnownModelId | None) -> tuple[Observation, ...]:
     raw = item.absolute_path.read_bytes()
     try:
         if item.extension == ".py":
             text = _decode_text(raw)
-            return extract_python_observations(item.relative_path, text)
+            with warnings.catch_warnings():
+                # The scanned project's SyntaxWarnings are not ours to print.
+                warnings.simplefilter("ignore")
+                return extract_python_observations(item.relative_path, text, known)
         if item.extension == ".json":
             text = _decode_text(raw)
-            return extract_json_observations(item.relative_path, text)
+            return extract_json_observations(item.relative_path, text, known)
         if item.extension == ".toml":
-            return extract_toml_observations(item.relative_path, raw)
+            return extract_toml_observations(item.relative_path, raw, known)
+        if item.extension in TEXT_EXTENSIONS:
+            text = _decode_text(raw)
+            return extract_text_observations(item.relative_path, item.extension, text, known)
     finally:
         del raw
     return ()

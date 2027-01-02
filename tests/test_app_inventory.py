@@ -15,6 +15,7 @@ from samyak.app.models import (
     FINDING_MODEL_REFERENCE_UNKNOWN,
     AiOperationKind,
     ApplicationIdentityState,
+    Confidence,
     EvidenceType,
     MatchKind,
     UnboundReason,
@@ -111,7 +112,10 @@ def test_provider_less_unique_is_candidate_not_established(tmp_path: Path) -> No
     _save_catalog(_model("unique-id", lifecycle=_known(LifecycleState.RETIRED)))
     project = make_project(tmp_path, {"bot.py": _plain_source("unique-id")})
     extraction = extract_application(project)
-    assert extraction.report.findings == ()
+    finding = extraction.report.findings[0]
+    assert finding.confidence is Confidence.MEDIUM
+    assert finding.catalog_evidence is not None
+    assert finding.catalog_evidence.provider_id is None
     dep = _dependencies(extraction)[0]
     assert dep.application_identity is ApplicationIdentityState.CANDIDATE
     assert dep.samyak_id is None
