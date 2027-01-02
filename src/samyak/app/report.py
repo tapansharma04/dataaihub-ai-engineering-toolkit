@@ -7,8 +7,17 @@ the internal observation IR.
 from __future__ import annotations
 
 import json
+import unicodedata
+from collections import Counter
+from collections.abc import Callable
 
+from samyak.app.catalog_view import CATALOG_PROVIDERS
 from samyak.app.models import (
+    FINDING_MODEL_PROVIDER_AMBIGUOUS,
+    FINDING_MODEL_REFERENCE_REROUTED,
+    FINDING_MODEL_REFERENCE_RETIRED,
+    FINDING_MODEL_REFERENCE_UNKNOWN,
+    NOTICE_CATALOG_OUTDATED,
     AppFinding,
     AppInventory,
     ApplicationIdentityState,
@@ -16,25 +25,42 @@ from samyak.app.models import (
     AppReport,
     CatalogContext,
     CatalogEvidence,
+    Confidence,
     InventoryOperation,
     MatchKind,
     ModelDependency,
+    PathContext,
     SourceLocation,
     UnboundReason,
     UnresolvedOperation,
+    describe_days,
     public_identity_value,
 )
 
 REPORT_FORMATS = ("text", "json")
 
+_MAX_LOCATIONS = 5
+_MAX_LISTED_MODELS = 8
+_MAX_INVENTORY_MODELS = 20
+_MAX_NOTICES_SHOWN = 5
+_MAX_NOTICE_CHARS = 600
+
 
 def render_app_report(report: AppReport, fmt: str) -> str:
     """Render ``report`` as ``text`` or ``json``."""
     if fmt == "json":
-        return render_json_report(report)
+        return _encodable(render_json_report(report))
     if fmt == "text":
-        return render_text_report(report)
+        return _encodable(render_text_report(report))
     raise ValueError(f"Unsupported report format: {fmt}")
+
+
+def _encodable(text: str) -> str:
+    """Escape lone surrogates, which scanned source can contain but UTF-8 cannot.
+
+    The ``\\udXXX`` form is also a valid JSON escape.
+    """
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def render_json_report(report: AppReport) -> str:
@@ -65,8 +91,11 @@ def render_text_report(report: AppReport) -> str:
         "",
     ]
     lines.extend(_render_catalog(report.catalog))
-    lines.extend(_render_inventory(report.inventory))
+    for notice in report.notices:
+        if notice.code == NOTICE_CATALOG_OUTDATED:
+            lines.extend([f"WARNING: {notice.message}", ""])
     lines.extend(_render_findings(report.findings, catalog_present=report.catalog.present))
+    lines.extend(_render_inventory(report.inventory))
     lines.extend(_render_notices(report.notices))
     counts = report.severity_counts()
     lines.extend(
@@ -83,7 +112,19 @@ def render_text_report(report: AppReport) -> str:
             "a readiness score.",
         ]
     )
-    return "\n".join(lines) + "\n"
+    return "\n".join(_printable(line) for line in lines) + "\n"
+
+
+def _printable(line: str) -> str:
+    """Escape control and bidirectional characters that scanned files could plant."""
+    if line.isprintable():
+        return line
+    return "".join(
+        char.encode("unicode_escape").decode("ascii")
+        if unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        else char
+        for char in line
+    )
 
 
 def _render_catalog(catalog: CatalogContext) -> list[str]:
@@ -102,6 +143,14 @@ def _render_catalog(catalog: CatalogContext) -> list[str]:
                 f"Providers:                {providers}",
             ]
         )
+        if catalog.provider_ages:
+            ages = ", ".join(
+                f"{item.provider_id} {item.age_days}d" for item in catalog.provider_ages
+            )
+            lines.append(f"Data age:                 {ages}")
+        missing = [item for item in CATALOG_PROVIDERS if item not in catalog.providers]
+        if missing:
+            lines.append(f"Not checked:              {', '.join(missing)} (no saved data)")
     lines.append("")
     return lines
 
@@ -167,7 +216,7 @@ def _render_models(dependencies: tuple[ModelDependency, ...]) -> list[str]:
     if not dependencies:
         lines.extend(["  (none)", ""])
         return lines
-    for dependency in dependencies:
+    for dependency in dependencies[:_MAX_INVENTORY_MODELS]:
         lines.append(f"  {dependency.identity_label}")
         lines.append(f"    Identity:     {public_identity_value(dependency.application_identity)}")
         if (
@@ -181,9 +230,14 @@ def _render_models(dependencies: tuple[ModelDependency, ...]) -> list[str]:
         count = len(dependency.operations)
         label = "location" if count == 1 else "locations"
         lines.append(f"    Used:         {count} {label}")
-        for operation in dependency.operations:
+        for operation in dependency.operations[:_MAX_LOCATIONS]:
             lines.extend(_format_inventory_operation_lines(operation))
+        if count > _MAX_LOCATIONS:
+            lines.append(f"      {count - _MAX_LOCATIONS} more in the JSON report")
         lines.append("")
+    hidden = len(dependencies) - _MAX_INVENTORY_MODELS
+    if hidden > 0:
+        lines.extend([f"  {_count(hidden, 'more model')} in the JSON report", ""])
     return lines
 
 
@@ -209,14 +263,16 @@ def _format_inventory_catalog(dependency: ModelDependency, citation: CatalogEvid
     elif citation.lifecycle_status is not None:
         lines.append(f"    Lifecycle:    {citation.lifecycle_status}")
     elif dependency.application_identity is ApplicationIdentityState.CANDIDATE:
-        lines.append("    Lifecycle:    not applied")
+        lines.append("    Lifecycle:    see findings; provider is inferred")
     return lines
 
 
 def _format_inventory_operation_lines(operation: InventoryOperation) -> list[str]:
     pointer = _location_pointer(operation.path, operation.line_start, operation.line_end)
-    slot = operation.slot or "model"
-    if operation.expression is not None:
+    slot = operation.slot
+    if slot is None:
+        shown = repr(operation.detected_model_id)
+    elif operation.expression is not None:
         shown = f"{slot}={operation.expression}"
     else:
         shown = f"{slot}={operation.detected_model_id!r}"
@@ -305,9 +361,20 @@ def _render_notices(notices: tuple[AppNotice, ...]) -> list[str]:
     if not notices:
         lines.extend(["", "No analysis notices.", ""])
         return lines
+    counts: Counter[str] = Counter()
     for notice in notices:
+        counts[notice.code] += 1
+        if counts[notice.code] > _MAX_NOTICES_SHOWN:
+            continue
+        message = notice.message
+        if len(message) > _MAX_NOTICE_CHARS:
+            message = message[:_MAX_NOTICE_CHARS] + "... (full list in the JSON report)"
         location = f"  ({notice.path})" if notice.path else ""
-        lines.extend(["", f"{notice.code}{location}", f"      {notice.message}"])
+        lines.extend(["", f"{notice.code}{location}", f"      {message}"])
+    for code, count in counts.items():
+        if count > _MAX_NOTICES_SHOWN:
+            extra = count - _MAX_NOTICES_SHOWN
+            lines.extend(["", f"{code}: {extra} more in the JSON report"])
     lines.append("")
     return lines
 
@@ -327,9 +394,161 @@ def _render_findings(findings: tuple[AppFinding, ...], *, catalog_present: bool)
             )
         lines.extend(["", empty, ""])
         return lines
-    for finding in findings:
-        lines.extend(_render_finding(finding))
+    lifecycle = [item for item in findings if item.is_lifecycle]
+    primary = [item for item in lifecycle if _is_primary(item)]
+    if primary:
+        groups = _finding_groups(primary)
+        lines.extend(["", "Application code, soonest shutdown first", _shutdown_summary(groups)])
+        for group in groups:
+            lines.extend(_render_finding(group[0]))
+            lines.extend(_render_other_locations(group[1:]))
+    elif lifecycle:
+        lines.extend(
+            ["", "No deprecated, rerouted, or retired models confirmed in application code."]
+        )
+    rest = [item for item in lifecycle if not _is_primary(item)]
+    for heading, wanted in _SECONDARY_SECTIONS:
+        section = [item for item in rest if wanted(item)]
+        if section:
+            lines.extend(["", heading])
+            lines.extend(_compact_line(group) for group in _finding_groups(section))
+    lines.extend(_render_unclassified(findings))
     lines.append("")
+    return lines
+
+
+def _is_application(finding: AppFinding) -> bool:
+    return finding.path_context is PathContext.APPLICATION
+
+
+def _is_primary(finding: AppFinding) -> bool:
+    return _is_application(finding) and finding.confidence is not Confidence.LOW
+
+
+_SECONDARY_SECTIONS: tuple[tuple[str, Callable[[AppFinding], bool]], ...] = (
+    (
+        "Application code, low confidence (another host may be serving the model)",
+        _is_application,
+    ),
+    ("Tests and benchmarks", lambda item: item.path_context is PathContext.TEST),
+    ("Examples", lambda item: item.path_context is PathContext.EXAMPLE),
+    ("Documentation", lambda item: item.path_context is PathContext.DOCUMENTATION),
+)
+
+
+def _finding_groups(findings: list[AppFinding]) -> list[list[AppFinding]]:
+    """Group repeated references to one model, keeping the report's order."""
+    groups: dict[tuple[str, str, str], list[AppFinding]] = {}
+    for item in findings:
+        key = (item.code, item.evidence.detected_value, item.message)
+        groups.setdefault(key, []).append(item)
+    return list(groups.values())
+
+
+def _shutdown_summary(groups: list[list[AppFinding]]) -> str:
+    models = {group[0].evidence.detected_value: group[0] for group in groups}
+    gone = sum(1 for item in models.values() if item.is_shut_down)
+    rerouted = sum(1 for item in models.values() if item.is_rerouted)
+    upcoming = [item for item in models.values() if not item.is_shut_down and not item.is_rerouted]
+    parts = [f"{gone} already shut down", f"{len(upcoming)} deprecated"]
+    dates = [
+        item.catalog_evidence.retirement_date
+        for item in upcoming
+        if item.catalog_evidence is not None and item.catalog_evidence.retirement_date
+    ]
+    if dates:
+        parts[1] += f" (next shutdown {min(dates)})"
+    if rerouted:
+        parts.insert(1, f"{rerouted} rerouted to another model")
+    return f"  {_count(len(models), 'model')} affected: {', '.join(parts)}"
+
+
+def _render_other_locations(others: list[AppFinding]) -> list[str]:
+    if not others:
+        return []
+    lines = ["", f"      Also at {_count(len(others), 'more location')}:"]
+    for item in others[:_MAX_LOCATIONS]:
+        location = item.evidence
+        pointer = _location_pointer(location.path, location.line_start, location.line_end)
+        key = "" if location.config_key is None else f"  {location.config_key}"
+        lines.append(f"      - {pointer}{key}")
+    if len(others) > _MAX_LOCATIONS:
+        lines.append(f"      - {len(others) - _MAX_LOCATIONS} more in the JSON report")
+    return lines
+
+
+def _compact_line(group: list[AppFinding]) -> str:
+    first = group[0]
+    evidence = first.catalog_evidence
+    state = "retired" if first.code == FINDING_MODEL_REFERENCE_RETIRED else "deprecated"
+    when = ""
+    if evidence is not None and evidence.retirement_date is not None:
+        when = f", {_retirement_text(evidence)}"
+    if first.code == FINDING_MODEL_REFERENCE_REROUTED and evidence is not None:
+        state = _reroute_text(evidence)
+    files = _count(len({item.evidence.path for item in group}), "file")
+    return (
+        f"  {first.evidence.detected_value}: {state}{when}; "
+        f"{_count(len(group), 'reference')} in {files}, first {_finding_pointer(first)}"
+    )
+
+
+def _finding_pointer(finding: AppFinding) -> str:
+    location = finding.evidence
+    return _location_pointer(location.path, location.line_start, location.line_end)
+
+
+def _retirement_text(evidence: CatalogEvidence) -> str:
+    days = evidence.days_until_retirement
+    suffix = "" if days is None else f" ({describe_days(days)})"
+    return f"{evidence.retirement_date}{suffix}"
+
+
+def _reroute_text(evidence: CatalogEvidence) -> str:
+    start = evidence.rerouted_from
+    if evidence.rerouting_in_effect:
+        since = "" if start is None else f" since {start}"
+        return f"rerouted to {evidence.rerouted_to_samyak_id}{since}"
+    return f"rerouted to {evidence.rerouted_to_samyak_id} from {start}"
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
+def _render_unclassified(findings: tuple[AppFinding, ...]) -> list[str]:
+    """Summarize unknown and ambiguous ids. JSON keeps every occurrence."""
+    lines: list[str] = []
+    for code, heading, advice in (
+        (
+            FINDING_MODEL_REFERENCE_UNKNOWN,
+            "Not in the provider's saved catalog",
+            "Unknown does not mean retired. Check the spelling, or refresh the catalog "
+            "with `samyak model update`.",
+        ),
+        (
+            FINDING_MODEL_PROVIDER_AMBIGUOUS,
+            "Listed by more than one provider",
+            "Samyak cannot tell which provider applies, so no lifecycle is reported.",
+        ),
+    ):
+        counts = Counter(item.evidence.detected_value for item in findings if item.code == code)
+        if not counts:
+            continue
+        ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        shown = ", ".join(f"{value!r} ({count})" for value, count in ranked[:_MAX_LISTED_MODELS])
+        more = len(ranked) - _MAX_LISTED_MODELS
+        if more > 0:
+            shown += f", and {more} more"
+        lines.extend(
+            [
+                "",
+                f"{heading}: {_count(counts.total(), 'reference')} to "
+                f"{_count(len(counts), 'model ID')}",
+                f"  {shown}",
+                f"  {advice} Every location is in the JSON report.",
+            ]
+        )
     return lines
 
 
@@ -338,6 +557,7 @@ def _render_finding(finding: AppFinding) -> list[str]:
         "",
         f"{finding.severity.value}  {finding.title}",
         f"      Code: {finding.code}",
+        f"      Confidence: {finding.confidence.value}",
         "",
     ]
     lines.extend(_format_source(finding.evidence, expression=finding.reference_expression))
@@ -384,32 +604,18 @@ def _format_resolution(location: SourceLocation) -> list[str]:
 
 
 def _format_catalog(evidence: CatalogEvidence) -> list[str]:
-    identity = (
-        evidence.samyak_id
-        if evidence.samyak_id is not None
-        else "(not an established catalog identity)"
-    )
-    lines = [
-        f"      Catalog: {identity}",
-        f"               match: {evidence.match_kind.value}",
-    ]
-    if evidence.provider_id is not None:
-        lines.append(f"               provider: {evidence.provider_id}")
-    if evidence.identity_kind is not None:
-        lines.append(f"               identity: {evidence.identity_kind}")
-    if evidence.lifecycle_status is not None:
-        lifecycle = evidence.lifecycle_status
-        if evidence.lifecycle_value is not None:
-            lifecycle = f"{lifecycle} {evidence.lifecycle_value}"
-        lines.append(f"               lifecycle: {lifecycle}")
-    if evidence.catalog_freshness:
-        status = evidence.catalog_freshness.get("status")
-        if status:
-            lines.append(f"               freshness: {status}")
-    if evidence.candidate_samyak_ids:
-        lines.append("               candidates: " + ", ".join(evidence.candidate_samyak_ids))
+    if evidence.samyak_id is not None:
+        identity = evidence.samyak_id
+    else:
+        identity = f"{', '.join(evidence.candidate_samyak_ids)} (provider inferred)"
+    lines = [f"      Catalog: {identity}"]
+    if evidence.retirement_date is not None:
+        lines.append(f"      Retirement: {_retirement_text(evidence)}")
+    if evidence.rerouted_to_samyak_id is not None:
+        text = _reroute_text(evidence)
+        lines.append(f"      Rerouting: {text[0].upper()}{text[1:]}")
     if evidence.replacement_samyak_ids:
-        lines.append("               replacement: " + ", ".join(evidence.replacement_samyak_ids))
+        lines.append(f"      Replacement: {', '.join(evidence.replacement_samyak_ids)}")
     return lines
 
 

@@ -9,11 +9,21 @@ No execution, imports, or cross-file lookup.
 from __future__ import annotations
 
 import ast
+import re
+from dataclasses import replace
+from functools import cached_property
 from urllib.parse import urlparse
 
 from samyak.app.extractors.constant_bindings import (
     ConstantBindingTable,
     collect_constant_bindings,
+)
+from samyak.app.extractors.text_scan import (
+    PROVIDER_AZURE,
+    KnownModelId,
+    is_azure_setting,
+    is_short_id,
+    known_ids_in,
 )
 from samyak.app.models import (
     AiOperationKind,
@@ -32,27 +42,50 @@ PROVIDER_ANTHROPIC = "anthropic"
 PROVIDER_NVIDIA = "nvidia"
 _NVIDIA_API_HOST = "integrate.api.nvidia.com"
 _OPENAI_CLIENT_NAMES = frozenset({"OpenAI", "AsyncOpenAI", "ChatOpenAI", "OpenAIEmbeddings"})
+_AZURE_CLIENT_NAMES = frozenset(
+    {"AzureOpenAI", "AsyncAzureOpenAI", "AzureChatOpenAI", "AzureOpenAIEmbeddings"}
+)
+_AZURE_CALL = "<azure client>"
 _BASE_URL_KWARGS = frozenset({"base_url", "openai_api_base"})
 _MAX_EXPRESSION_CHARS = 160
+_ID_WORD = re.compile(r"[\w./:@-]+")
 _GETENV_NAMES = frozenset({"getenv", "getenvb"})
 
 
-def extract_python_observations(relative_path: str, source: str) -> tuple[Observation, ...]:
-    """Parse ``source`` as Python and return model/import observations."""
+def extract_python_observations(
+    relative_path: str, source: str, known: KnownModelId | None = None
+) -> tuple[Observation, ...]:
+    """Parse ``source`` as Python and return model/import observations.
+
+    With ``known``, other string literals that are exactly a catalog id are
+    included too, e.g. ``Model("gpt-x")``, lists, and default values.
+    """
     tree = ast.parse(source, filename=relative_path)
-    bindings = collect_constant_bindings(relative_path, tree)
-    visitor = _Extractor(relative_path, bindings)
+    visitor = _Extractor(relative_path, tree)
     visitor.visit(tree)
+    if known is not None and _mentions_known_id(source, known):
+        visitor.add_known_strings(tree, known)
     return visitor.finish()
 
 
 class _Extractor(ast.NodeVisitor):
-    def __init__(self, relative_path: str, bindings: ConstantBindingTable) -> None:
+    def __init__(self, relative_path: str, tree: ast.AST) -> None:
         self._path = relative_path
-        self._bindings = bindings
+        self._tree = tree
         self._observations: list[Observation] = []
         self._imported_providers: set[str] = set()
         self._openai_client_providers: set[str] = set()
+        # Dotted variable name -> whether each client assigned to it is an Azure one.
+        self._client_names: dict[str, set[bool]] = {}
+        # Positions of values given to an Azure client or an `azure_deployment` setting.
+        self._azure_values: set[tuple[int, int]] = set()
+        # Model slots of calls on a variable, decided once every client is known.
+        self._receivers: dict[int, str] = {}
+
+    @cached_property
+    def _bindings(self) -> ConstantBindingTable:
+        """Built on first use: it needs its own tree walk, and most files never ask."""
+        return collect_constant_bindings(self._path, self._tree)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -73,6 +106,41 @@ class _Extractor(ast.NodeVisitor):
             self._observations.append(_import_observation(self._path, node, provider, node.module))
         self.generic_visit(node)
 
+    def visit_Assign(self, node: ast.Assign) -> None:
+        for target in node.targets:
+            self._record_client(target, node.value)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None:
+            self._record_client(node.target, node.value)
+        self.generic_visit(node)
+
+    def visit_withitem(self, node: ast.withitem) -> None:
+        if node.optional_vars is not None:
+            self._record_client(node.optional_vars, node.context_expr)
+        self.generic_visit(node)
+
+    def _record_client(self, target: ast.expr, value: ast.expr) -> None:
+        if isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple):
+            if len(target.elts) == len(value.elts):
+                for inner, item in zip(target.elts, value.elts, strict=True):
+                    self._record_client(inner, item)
+            return
+        name = _dotted_name(target)
+        if name is None:
+            return
+        if is_azure_setting(name):
+            self._mark_azure(value)
+        if isinstance(value, ast.Call):
+            is_azure = _call_symbol(value.func) in _AZURE_CLIENT_NAMES
+            self._client_names.setdefault(name, set()).add(is_azure)
+
+    def _mark_azure(self, value: ast.expr) -> None:
+        for item in ast.walk(value):
+            if isinstance(item, ast.Constant):
+                self._azure_values.add((item.lineno, item.col_offset))
+
     def visit_Call(self, node: ast.Call) -> None:
         if _is_dict_constructor(node.func):
             for keyword in node.keywords:
@@ -82,11 +150,22 @@ class _Extractor(ast.NodeVisitor):
             self.generic_visit(node)
             return
         symbol = _call_symbol(node.func)
+        if symbol in _AZURE_CLIENT_NAMES:
+            self._openai_client_providers.add(PROVIDER_AZURE)
+            for argument in (*node.args, *(item.value for item in node.keywords)):
+                self._mark_azure(argument)
         if symbol in _OPENAI_CLIENT_NAMES:
             self._openai_client_providers.add(self._openai_client_provider(node))
+        receiver = _dotted_name(node.func)
         for keyword in node.keywords:
+            if keyword.arg is not None and is_azure_setting(keyword.arg):
+                self._mark_azure(keyword.value)
             if keyword.arg not in MODEL_KWARG_NAMES:
                 continue
+            if symbol in _AZURE_CLIENT_NAMES:
+                self._receivers[len(self._observations)] = _AZURE_CALL
+            elif receiver is not None:
+                self._receivers[len(self._observations)] = receiver
             self._emit_call_slot(keyword.arg, keyword.value, symbol)
         self.generic_visit(node)
 
@@ -97,6 +176,8 @@ class _Extractor(ast.NodeVisitor):
             key = _string_constant(key_node)
             if key is None:
                 continue
+            if is_azure_setting(key):
+                self._mark_azure(value_node)
             self._emit_dict_slot(key, value_node)
         self.generic_visit(node)
 
@@ -116,9 +197,12 @@ class _Extractor(ast.NodeVisitor):
     def _serving_provider(self) -> str | None:
         """The one provider this file's model ids belong to, if established.
 
-        NVIDIA is normally called through the OpenAI SDK. When a file has
-        clients for both services, no provider is attached.
+        NVIDIA and Azure are normally called through the OpenAI SDK. When a file
+        has clients for more than one service, no provider is attached. An Azure
+        client only speaks for the ids passed to it, so it settles nothing here.
         """
+        if PROVIDER_AZURE in self._openai_client_providers:
+            return None
         providers = set(self._imported_providers)
         if PROVIDER_NVIDIA in self._openai_client_providers:
             providers.discard(PROVIDER_OPENAI)
@@ -241,10 +325,65 @@ class _Extractor(ast.NodeVisitor):
         )
         return True
 
+    def add_known_strings(self, tree: ast.AST, known: KnownModelId) -> None:
+        """Add exact catalog ids that are not already covered by a model slot."""
+        covered: set[tuple[int | None, str]] = set()
+        for item in self._observations:
+            for location in (item.location, item.resolution_source):
+                if location is not None:
+                    covered.add((location.line_start, location.detected_value))
+        strings = _StringCollector()
+        strings.visit(tree)
+        # An id such as "o3" is also ozone. It needs a variable named after a model,
+        # a provider import, or a longer id in the same file to count as one.
+        supported = bool(self._imported_providers)
+        short: list[Observation] = []
+        for node, value in strings.found:
+            key = strings.settings.get(id(node))
+            for model_id in known_ids_in(value, known, key):
+                if (node.lineno, model_id) in covered:
+                    continue
+                covered.add((node.lineno, model_id))
+                unsure = key is None and is_short_id(model_id)
+                supported = supported or not unsure
+                (short if unsure else self._observations).append(
+                    Observation(
+                        kind=ObservationKind.MODEL_REFERENCE,
+                        location=SourceLocation(
+                            path=self._path,
+                            evidence_type=EvidenceType.PYTHON_LITERAL,
+                            detected_value=model_id,
+                            line_start=node.lineno,
+                            line_end=_end_lineno(node),
+                        ),
+                        provider_id=(
+                            PROVIDER_AZURE
+                            if (node.lineno, node.col_offset) in self._azure_values
+                            else None
+                        ),
+                    )
+                )
+
+        if supported or any(
+            item.kind is ObservationKind.MODEL_REFERENCE for item in self._observations
+        ):
+            self._observations.extend(short)
+
     def finish(self) -> tuple[Observation, ...]:
         unique_provider = self._serving_provider()
+        calls_azure = PROVIDER_AZURE in self._openai_client_providers
         attached: list[Observation] = []
-        for item in self._observations:
+        for index, item in enumerate(self._observations):
+            if item.provider_id is None and self._is_azure_receiver(self._receivers.get(index)):
+                attached.append(replace(item, provider_id=PROVIDER_AZURE))
+                continue
+            if (
+                calls_azure
+                and item.kind is ObservationKind.MODEL_REFERENCE
+                and item.provider_id is None
+            ):
+                attached.append(replace(item, possible_host=PROVIDER_AZURE))
+                continue
             if (
                 item.kind in {ObservationKind.MODEL_REFERENCE, ObservationKind.AI_OPERATION}
                 and item.provider_id is None
@@ -266,6 +405,114 @@ class _Extractor(ast.NodeVisitor):
                 continue
             attached.append(item)
         return sort_observations(attached)
+
+    def _is_azure_receiver(self, receiver: str | None) -> bool:
+        """Whether a call is made on a variable that only ever holds Azure clients."""
+        if receiver is None:
+            return False
+        if receiver == _AZURE_CALL:
+            return True
+        parts = receiver.split(".")
+        for end in range(len(parts) - 1, 0, -1):
+            kinds = self._client_names.get(".".join(parts[:end]))
+            if kinds is not None:
+                return kinds == {True}
+        return False
+
+
+def _mentions_known_id(source: str, known: KnownModelId) -> bool:
+    """Cheap text check that avoids another tree walk for most files."""
+    return any(known(word.strip(".:/-")) for word in set(_ID_WORD.findall(source)))
+
+
+class _StringCollector(ast.NodeVisitor):
+    """String literals that could select a model.
+
+    Skips docstrings, f-string fragments, comparisons, ``Literal[...]`` types,
+    ``case`` patterns, and mapping keys: none of those sends a request.
+    """
+
+    def __init__(self) -> None:
+        self.found: list[tuple[ast.Constant, str]] = []
+        # Node id -> the name its value is assigned to, when that names a model.
+        self.settings: dict[int, str] = {}
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if isinstance(node.value, str):
+            self.found.append((node, node.value))
+
+    def _note_setting(self, name: str | None, value: ast.expr | None) -> None:
+        """Cover ``model = "x"``, ``model="x"``, ``def f(model="x")`` and lists of these."""
+        if name is None or value is None or "model" not in name.rsplit(".", 1)[-1].lower():
+            return
+        candidates = [value]
+        if isinstance(value, ast.Call) and _is_environment_expression(value):
+            candidates = value.args[1:]
+        elif isinstance(value, ast.BoolOp):
+            candidates = value.values
+        elif isinstance(value, ast.List | ast.Tuple | ast.Set):
+            candidates = value.elts
+        for item in candidates:
+            if isinstance(item, ast.Constant):
+                self.settings[id(item)] = name
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        for target in node.targets:
+            self._note_setting(_dotted_name(target), node.value)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self._note_setting(_dotted_name(node.target), node.value)
+        self.generic_visit(node)
+
+    def visit_keyword(self, node: ast.keyword) -> None:
+        self._note_setting(node.arg, node.value)
+        self.generic_visit(node)
+
+    def visit_arguments(self, node: ast.arguments) -> None:
+        positional = [*node.posonlyargs, *node.args]
+        defaults = node.defaults
+        if defaults:
+            for argument, default in zip(positional[-len(defaults) :], defaults, strict=True):
+                self._note_setting(argument.arg, default)
+        for argument, kw_default in zip(node.kwonlyargs, node.kw_defaults, strict=True):
+            self._note_setting(argument.arg, kw_default)
+        self.generic_visit(node)
+
+    def visit_Expr(self, node: ast.Expr) -> None:
+        if not isinstance(node.value, ast.Constant):
+            self.generic_visit(node)
+
+    def visit_JoinedStr(self, node: ast.JoinedStr) -> None:
+        return
+
+    def visit_Compare(self, node: ast.Compare) -> None:
+        for operand in (node.left, *node.comparators):
+            if isinstance(operand, ast.Call):
+                self.visit(operand)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr in {"startswith", "endswith"}:
+            return
+        if _is_environment_expression(node):
+            # The first argument is a variable name; only the default can be a model.
+            for argument in node.args[1:]:
+                self.visit(argument)
+            return
+        self.generic_visit(node)
+
+    def visit_MatchValue(self, node: ast.MatchValue) -> None:
+        return
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        # Covers `Literal["x"]` and lookups such as `prices["x"]`.
+        self.visit(node.value)
+
+    def visit_Dict(self, node: ast.Dict) -> None:
+        for key, value in zip(node.keys, node.values, strict=True):
+            self._note_setting(None if key is None else _string_constant(key), value)
+            self.visit(value)
 
 
 def _import_observation(path: str, node: ast.stmt, provider: str, detected: str) -> Observation:
@@ -367,6 +614,17 @@ def _end_lineno(node: ast.AST) -> int:
     if isinstance(lineno, int):
         return lineno
     raise TypeError("AST node is missing lineno")
+
+
+def _dotted_name(node: ast.expr) -> str | None:
+    """``self.client`` for a name or attribute chain, else ``None``."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return ".".join([node.id, *reversed(parts)])
 
 
 def _call_symbol(func: ast.expr) -> str | None:

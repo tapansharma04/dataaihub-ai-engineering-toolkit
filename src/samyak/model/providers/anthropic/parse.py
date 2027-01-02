@@ -19,8 +19,10 @@ from urllib.parse import urlparse
 
 from samyak.model.identity import IdentityKind
 from samyak.model.markdown import (
+    MarkdownSection,
     code_spans,
     has_heading,
+    has_unread_table,
     labeled_value,
     markdown_links,
     normalize_heading,
@@ -36,6 +38,10 @@ from samyak.model.providers.anthropic.observations import (
 )
 from samyak.model.providers.anthropic.sources import AnthropicSourceType, CapturedSource
 
+_INCLUDED_ALIAS = re.compile(
+    r"\bretirement includes\s+`([^`]+)`,\s+the same model['\u2019]s ID without a date\b",
+    re.IGNORECASE,
+)
 _MODEL_ID = re.compile(r"^claude-[a-z0-9][a-z0-9._-]*$")
 _MODEL_PAGE_PATH = re.compile(
     r"^/docs/en/models/([a-z0-9][a-z0-9._-]*)/overview(?:\.md)?$",
@@ -297,10 +303,13 @@ def _parse_deprecations(source: CapturedSource) -> tuple[AnthropicModelObservati
     past: list[AnthropicModelObservation] = []
     status_section = section_named(sections, "Model status")
     status_text = status_section.body if status_section is not None else body
+    if has_unread_table(status_text):
+        raise _unread_section("Model status")
     for table in pipe_tables(status_text):
-        if not _is_status_table(table):
-            continue
-        current.extend(_status_table_observations(table, source=ref))
+        found = _status_table_observations(table, source=ref) if _is_status_table(table) else ()
+        if not any(item.lifecycle is not None for item in found):
+            raise _unread_section("Model status")
+        current.extend(found)
     current_ids = {item.provider_model_id for item in current}
     overview = section_named(sections, "Overview")
     if overview is not None:
@@ -317,11 +326,27 @@ def _parse_deprecations(source: CapturedSource) -> tuple[AnthropicModelObservati
                 )
             )
             current_ids.add(model_id)
-    history_text = _section_with_children(sections, "Deprecation history")
-    for table in pipe_tables(history_text):
-        if not _is_history_table(table):
-            continue
-        past.extend(_history_table_observations(table, source=ref))
+    # Undated id -> the dated id whose retirement the page says includes it.
+    included: dict[str, str] = {}
+    for section in _section_with_children(sections, "Deprecation history"):
+        if has_unread_table(section.body):
+            raise _unread_section(section.title)
+        announced: list[AnthropicModelObservation] = []
+        for table in pipe_tables(section.body):
+            found = (
+                _history_table_observations(table, source=ref) if _is_history_table(table) else ()
+            )
+            if not found:
+                raise _unread_section(section.title)
+            announced.extend(found)
+        past.extend(announced)
+        targets = {item.provider_model_id for item in announced}
+        if len(targets) == 1:
+            (target,) = targets
+            for match in _INCLUDED_ALIAS.finditer(section.body):
+                alias = _claude_api_id(f"`{match.group(1)}`")
+                if alias is not None and alias != target:
+                    included[alias] = target
     if not current and not past:
         raise AnthropicParseError("Anthropic deprecations page did not list any models")
     replacements: dict[str, list[str]] = {}
@@ -339,39 +364,60 @@ def _parse_deprecations(source: CapturedSource) -> tuple[AnthropicModelObservati
             observation = replace(observation, replacements=found)
         merged.append(observation)
     past_only = [item for item in past if item.provider_model_id not in current_ids]
-    return tuple(merged + past_only)
+    found_all = merged + past_only
+    by_id = {item.provider_model_id: item for item in found_all}
+    # The page states one retirement for both ids, so the alias carries the same facts.
+    aliases = [
+        replace(
+            by_id[target],
+            provider_model_id=alias,
+            identity_kind=IdentityKind.ALIAS,
+            resolves_to=target,
+        )
+        for alias, target in included.items()
+        if alias not in by_id
+    ]
+    return tuple(found_all + aliases)
 
 
-def _section_with_children(sections: tuple, title: str) -> str:
+def _unread_section(title: str) -> AnthropicParseError:
+    return AnthropicParseError(
+        f'Anthropic deprecations section "{title}" has a table but no model could be read from it'
+    )
+
+
+def _section_with_children(
+    sections: tuple[MarkdownSection, ...], title: str
+) -> tuple[MarkdownSection, ...]:
     wanted = normalize_heading(title)
     collecting = False
     level: int | None = None
-    parts: list[str] = []
+    parts: list[MarkdownSection] = []
     for section in sections:
         if not collecting:
             if normalize_heading(section.title) == wanted:
                 collecting = True
                 level = section.level
-                parts.append(section.body)
+                parts.append(section)
             continue
         if level is not None and section.level <= level:
             break
-        parts.append(section.body)
-    return "\n".join(parts)
+        parts.append(section)
+    return tuple(parts)
 
 
 def _is_status_table(table: tuple[dict[str, str], ...]) -> bool:
     if not table:
         return False
     keys = {normalize_heading(_visible_text(key)) for key in table[0]}
-    return "api model name" in keys and "current state" in keys
+    return {"api model name", "current state", "tentative retirement date"} <= keys
 
 
 def _is_history_table(table: tuple[dict[str, str], ...]) -> bool:
     if not table:
         return False
     keys = {normalize_heading(_visible_text(key)) for key in table[0]}
-    return "deprecated model" in keys and "recommended replacement" in keys
+    return {"deprecated model", "recommended replacement", "retirement date"} <= keys
 
 
 def _status_table_observations(

@@ -29,7 +29,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from samyak.__version__ import __version__
-from samyak.app.errors import ENGINE_EXIT_CODE, USAGE_EXIT_CODE, AppPathError
+from samyak.app.errors import ENGINE_EXIT_CODE, FINDINGS_EXIT_CODE, USAGE_EXIT_CODE, AppPathError
+from samyak.app.gate import FAIL_ON_CHOICES, FailPolicy, blocking_gap, matching_findings
+from samyak.app.models import NOTICE_CATALOG_OUTDATED, AppReport
 from samyak.app.pipeline import extract_application
 from samyak.app.report import REPORT_FORMATS as APP_REPORT_FORMATS
 from samyak.app.report import render_app_report
@@ -192,12 +194,18 @@ def build_parser() -> argparse.ArgumentParser:
         "check",
         help="Inspect a local AI application project",
         description=(
-            "Inspect a local AI application. Reads Python, JSON, and TOML in the "
-            "project directory and reports model dependencies, unresolved AI "
+            "Inspect a local AI application. Reads Python, JSON, TOML, YAML, .env, "
+            "JavaScript/TypeScript, Go, and shell files in the project directory and "
+            "reports model dependencies, unresolved AI "
             "operations, and lifecycle findings using the local Model Intelligence "
             "catalog if present. Local files only. Offline. Read-only: does not "
             "refresh the catalog, does not call provider APIs, and does not "
             "require an API key."
+        ),
+        epilog=(
+            "Exit codes: 0 completed (findings alone do not change it); 1 findings "
+            "matched --fail-on or --fail-within; 2 invalid input, or a fail option was "
+            "set but the project could not be fully checked; 3 unexpected failure."
         ),
     )
     check.add_argument(
@@ -214,6 +222,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         "-o",
         help="Optional path to write the report (default: stdout)",
+    )
+    check.add_argument(
+        "--fail-on",
+        choices=FAIL_ON_CHOICES,
+        help=(
+            "Exit 1 when application code references a model that is already shut down "
+            "(retired), also when its requests are answered by another model (rerouted), "
+            "or also when it is deprecated in any way (deprecated)"
+        ),
+    )
+    check.add_argument(
+        "--fail-within",
+        type=_non_negative_days,
+        metavar="DAYS",
+        help="Exit 1 when a referenced model is shut down or will be within DAYS days",
+    )
+    check.add_argument(
+        "--fail-include-non-app",
+        action="store_true",
+        help="Let tests, benchmarks, examples, and docs trigger the fail options too",
     )
     check.set_defaults(handler=_run_app_check)
 
@@ -581,7 +609,22 @@ def _run_app(args: argparse.Namespace) -> int:
     return USAGE_EXIT_CODE
 
 
+def _non_negative_days(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be a whole number of days, 0 or more")
+    return value
+
+
 def _run_app_check(args: argparse.Namespace) -> int:
+    policy = FailPolicy(
+        fail_on=args.fail_on,
+        fail_within=args.fail_within,
+        include_non_app=args.fail_include_non_app,
+    )
     try:
         extraction = extract_application(args.path)
     except AppPathError as exc:
@@ -604,6 +647,30 @@ def _run_app_check(args: argparse.Namespace) -> int:
             return USAGE_EXIT_CODE
     else:
         sys.stdout.write(rendered)
+    return _app_gate_exit(extraction.report, policy)
+
+
+def _app_gate_exit(report: AppReport, policy: FailPolicy) -> int:
+    """Apply the opt-in failure policy. Explanations go to stderr."""
+    if not policy.enabled:
+        return 0
+    for notice in report.notices:
+        if notice.code == NOTICE_CATALOG_OUTDATED:
+            print(f"warning: {notice.message}", file=sys.stderr)
+    matched = matching_findings(report, policy)
+    if matched:
+        models = sorted({item.evidence.detected_value for item in matched})
+        shown = ", ".join(repr(item) for item in models[:10])
+        more = f" and {len(models) - 10} more" if len(models) > 10 else ""
+        print(
+            f"failed: {len(matched)} finding(s) matched the fail options: {shown}{more}",
+            file=sys.stderr,
+        )
+        return FINDINGS_EXIT_CODE
+    gap = blocking_gap(report)
+    if gap is not None:
+        print(f"error: cannot confirm a pass: {gap}", file=sys.stderr)
+        return USAGE_EXIT_CODE
     return 0
 
 

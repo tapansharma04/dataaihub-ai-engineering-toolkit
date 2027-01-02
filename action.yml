@@ -1,0 +1,50 @@
+name: Samyak model shutdown check
+description: Refresh the model catalog, then check whether a model shutdown will break this app.
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  path:
+    description: Project directory to check, relative to the workspace.
+    default: "."
+  providers:
+    description: >-
+      Space- or comma-separated providers to refresh: anthropic, fireworks, google,
+      nvidia, openai, together. Models from other providers are not checked. NVIDIA
+      takes several minutes.
+    default: openai anthropic google
+  fail-on:
+    description: "Fail on models that are 'retired', 'rerouted' or 'deprecated'. Empty to disable."
+    default: retired
+  fail-within:
+    description: Also fail on models that shut down within this many days. Empty to disable.
+    default: "30"
+  include-non-app:
+    description: "Set to 'true' to let tests, benchmarks, examples, and docs fail the check."
+    default: "false"
+  python-version:
+    description: Python version used to run Samyak (3.12 or newer).
+    default: "3.12"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      id: python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+        update-environment: false
+    - name: Check for model shutdowns
+      shell: bash
+      # Inputs go through the environment so they are never parsed as shell code.
+      env:
+        SAMYAK_PYTHON: ${{ steps.python.outputs.python-path }}
+        SAMYAK_ACTION_PATH: ${{ github.action_path }}
+        SAMYAK_INPUT_PATH: ${{ inputs.path }}
+        SAMYAK_INPUT_PROVIDERS: ${{ inputs.providers }}
+        SAMYAK_INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        SAMYAK_INPUT_FAIL_WITHIN: ${{ inputs.fail-within }}
+        SAMYAK_INPUT_INCLUDE_NON_APP: ${{ inputs.include-non-app }}
+      run: bash "$SAMYAK_ACTION_PATH/action/run.sh"

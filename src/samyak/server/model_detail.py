@@ -50,6 +50,7 @@ _FACT_LABEL = {
     "deprecated_at": "Deprecated at",
     "retirement_at": "Retirement at",
     "replacement": "Replacement",
+    "rerouting": "Rerouting",
     "context_window": "Context window",
     "max_input_tokens": "Max input tokens",
     "max_output_tokens": "Max output tokens",
@@ -175,6 +176,7 @@ def render_model_detail(catalog: ModelCatalog, record: ModelRecord) -> str:
                 record.replacement,
                 format_known=lambda value: _replacements_html(value, present),
             ),
+            _rerouting_html(record, present),
             "</section>",
             _evidence_section(catalog, record),
         ]
@@ -289,6 +291,15 @@ def _linked_identity(identity: ModelIdentity, present: Mapping[str, ModelRecord]
     if identity.samyak_id in present:
         return f'<a href="{_e(model_href(identity.samyak_id))}">{label}</a>'
     return f'{label} <span class="muted">not in this catalog</span>'
+
+
+def _rerouting_html(record: ModelRecord, present: Mapping[str, ModelRecord]) -> str:
+    reroute = record.rerouting.value
+    if reroute is None:
+        return ""
+    start = reroute.effective_from
+    since = "" if start is None else f" from {_e(start)}"
+    return f"<p>Requests are answered by {_identity_html(reroute.target, present)}{since}.</p>"
 
 
 def _dl(rows: Sequence[tuple[str, str]]) -> str:

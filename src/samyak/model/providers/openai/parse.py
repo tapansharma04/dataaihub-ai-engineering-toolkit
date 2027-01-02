@@ -20,6 +20,7 @@ from samyak.model.markdown import (
     bullet_items,
     code_spans,
     has_heading,
+    has_unread_table,
     labeled_value,
     markdown_links,
     normalize_heading,
@@ -39,6 +40,31 @@ from samyak.model.providers.openai.sources import (
 )
 
 _MODEL_ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+# Columns that hold only models, then the column OpenAI shares with features.
+_MODEL_COLUMNS = (
+    "model / system",
+    "model snapshot",
+    "model family / snapshot",
+    "model",
+    "affected model",
+    "deprecated model",
+    "legacy model",
+)
+_MIXED_COLUMN = "affected model or feature"
+_REPLACEMENT_COLUMNS = (
+    "recommended replacement",
+    "listed replacement",
+    "substitute model",
+    "recommended replacement base model",
+)
+_SHUTDOWN_COLUMNS = ("shutdown date", "retired date", "retirement date")
+_DEPRECATED_COLUMNS = ("deprecation date", "deprecated date", "notice date")
+# Table layouts in a deprecation listing that never describe models.
+_TIMELINE_COLUMNS = frozenset({"date", "update"})
+_FEATURE_COLUMNS = frozenset({"system", "training price"})
+# A row such as "Fine-tuning on `ada`" retires a feature, not the model it names.
+_FEATURE_OF_MODEL = re.compile(r"\bfine-tuning\b[^`]*\bon\s*`", re.IGNORECASE)
+_FEATURE_ROW = re.compile(r"\bapis?\b|\bendpoints?\b|/v\d+/|openai-beta|fine-tuning", re.IGNORECASE)
 _MODEL_PAGE_PATH = re.compile(r"^/api/docs/models/([^/]+)\.md$")
 _HEADING_DATE = re.compile(r"^(\d{4}-\d{2}-\d{2})\b")
 _CONTEXT_WINDOW = re.compile(r"^([\d,]+)\s+context window\b", re.IGNORECASE)
@@ -177,16 +203,21 @@ def _parse_deprecations(source: CapturedSource) -> tuple[OpenAIModelObservation,
     listing_level: int | None = None
     announced_on: str | None = None
     announcement_level: int | None = None
+    listing_title = ""
+    # Listing title -> whether any model was read from its tables.
+    tables_read: dict[str, bool] = {}
     ref = _source_ref(source)
     for section in sections:
         title = normalize_heading(section.title)
         if title == "upcoming deprecations":
             listing = "upcoming"
+            listing_title = section.title.strip()
             listing_level = section.level
             announced_on = None
             announcement_level = None
         elif title == "past deprecations":
             listing = "past"
+            listing_title = section.title.strip()
             listing_level = section.level
             announced_on = None
             announcement_level = None
@@ -198,7 +229,10 @@ def _parse_deprecations(source: CapturedSource) -> tuple[OpenAIModelObservation,
             announced_on = None
             announcement_level = None
         if listing is None or listing_level is None:
+            _reject_unlisted_model_tables(section.title.strip(), section.body)
             continue
+        if has_unread_table(section.body):
+            raise _unread_section(section.title.strip())
         heading_date = _HEADING_DATE.match(section.title.strip())
         if heading_date is not None:
             announced_on = heading_date.group(1)
@@ -209,17 +243,85 @@ def _parse_deprecations(source: CapturedSource) -> tuple[OpenAIModelObservation,
             announced_on = None
             announcement_level = None
         for table in pipe_tables(section.body):
-            observations.extend(
-                _observations_from_deprecation_table(
-                    table,
-                    source=ref,
-                    listing=listing,
-                    announced_on=announced_on,
-                )
+            found = _observations_from_deprecation_table(
+                table,
+                source=ref,
+                listing=listing,
+                announced_on=announced_on,
             )
+            if not found and not _is_feature_table(table):
+                raise _unread_section(section.title.strip())
+            if found and not any(_states_shutdown_date(row) for row in table):
+                raise OpenAIParseError(
+                    f'OpenAI deprecations section "{section.title.strip()}" has a table '
+                    "but no shutdown date could be read from it"
+                )
+            tables_read[listing_title] = tables_read.get(listing_title, False) or bool(found)
+            observations.extend(found)
+    for title, read in tables_read.items():
+        if not read:
+            raise _unread_section(title)
     if not observations:
         raise OpenAIParseError("OpenAI deprecations page did not list any models")
     return tuple(observations)
+
+
+def _unread_section(title: str) -> OpenAIParseError:
+    return OpenAIParseError(
+        f'OpenAI deprecations section "{title}" has a table but no model could be read from it'
+    )
+
+
+def _reject_unlisted_model_tables(title: str, body: str) -> None:
+    """Fail when a shutdown table for models sits under a heading we do not know.
+
+    OpenAI lists retired features under their own heading. Any other heading
+    with a model shutdown table means a listing was renamed.
+    """
+    if "feature" in title.lower():
+        return
+    for table in pipe_tables(body):
+        columns = {_normalize_column(key) for key in table[0]}
+        if columns & set(_SHUTDOWN_COLUMNS) and columns & {*_MODEL_COLUMNS, _MIXED_COLUMN}:
+            raise OpenAIParseError(
+                f'OpenAI deprecations section "{title}" lists model shutdown dates '
+                "but is not a known listing"
+            )
+
+
+def _states_shutdown_date(row: dict[str, str]) -> bool:
+    """A cell such as "Jun 13, 2024 Earliest estimate" states one that we do not save."""
+    cells = {_normalize_column(key): value for key, value in row.items()}
+    return re.search(r"\b\d{4}\b", _first_cell(cells, _SHUTDOWN_COLUMNS)) is not None
+
+
+def _is_feature_table(table: tuple[dict[str, str], ...]) -> bool:
+    """Whether a table that yielded no model is one that describes none."""
+    columns = {_normalize_column(key) for key in table[0]}
+    if columns == _TIMELINE_COLUMNS or columns & _FEATURE_COLUMNS:
+        return True
+    cells = [
+        _first_cell(
+            {_normalize_column(key): value for key, value in row.items()},
+            (*_MODEL_COLUMNS, _MIXED_COLUMN),
+        )
+        for row in table
+    ]
+    return all(_FEATURE_ROW.search(cell) for cell in cells)
+
+
+def _deprecated_model_ids(cells: dict[str, str]) -> tuple[str, tuple[str, ...]]:
+    """Return the affected cell and the models it retires."""
+    if "training price" in cells:
+        return "", ()
+    cell = _first_cell(cells, _MODEL_COLUMNS)
+    mixed = not cell and _MIXED_COLUMN in cells
+    if mixed:
+        cell = cells[_MIXED_COLUMN]
+    # A shared column names features in plain words, so only code is an id there.
+    if _FEATURE_OF_MODEL.search(cell) or (mixed and not code_spans(cell)):
+        return cell, ()
+    return cell, _model_ids_from_cell(cell)
 
 
 def _observations_from_deprecation_table(
@@ -232,17 +334,7 @@ def _observations_from_deprecation_table(
     observations: list[OpenAIModelObservation] = []
     for row in table:
         cells = {_normalize_column(key): value for key, value in row.items()}
-        model_cell = _first_cell(
-            cells,
-            (
-                "model / system",
-                "model snapshot",
-                "model family / snapshot",
-                "model",
-                "affected model",
-            ),
-        )
-        model_ids = _model_ids_from_cell(model_cell)
+        model_cell, model_ids = _deprecated_model_ids(cells)
         if not model_ids:
             continue
         # ``id \| snapshot`` is one offering. The first id is the row identity
@@ -254,20 +346,13 @@ def _observations_from_deprecation_table(
         else:
             identities = model_ids
             alias_ids = ()
-        replacements = _model_ids_from_cell(
-            _first_cell(
-                cells,
-                (
-                    "recommended replacement",
-                    "substitute model",
-                    "recommended replacement base model",
-                ),
-            )
+        replacements = tuple(
+            item
+            for item in _model_ids_from_cell(_first_cell(cells, _REPLACEMENT_COLUMNS))
+            if item not in identities
         )
-        retirement_at = _parse_iso_date(
-            _first_cell(cells, ("shutdown date", "retired date", "retirement date"))
-        )
-        deprecated_at = _parse_iso_date(_first_cell(cells, ("deprecation date", "deprecated date")))
+        retirement_at = _parse_iso_date(_first_cell(cells, _SHUTDOWN_COLUMNS))
+        deprecated_at = _parse_iso_date(_first_cell(cells, _DEPRECATED_COLUMNS))
         if deprecated_at is None:
             deprecated_at = announced_on
         if (

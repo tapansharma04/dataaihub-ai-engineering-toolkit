@@ -32,8 +32,10 @@ from samyak.model.facts import (
     LifecycleState,
     Modality,
     Provenance,
+    Reroute,
     SourceKind,
     identity_from_mapping,
+    unverified_fact,
 )
 from samyak.model.identity import IdentityKind, ModelIdentity
 from samyak.model.records import (
@@ -106,6 +108,7 @@ _RECORD_FIELDS = frozenset(
         "regions",
         "observed_sources",
         "evidence_disposition",
+        "rerouting",
     }
 )
 
@@ -220,7 +223,7 @@ def _record_from_dict(data: object, index: int) -> ModelRecord:
         prefix,
         data,
         _RECORD_FIELDS,
-        optional=frozenset({"evidence_disposition"}),
+        optional=frozenset({"evidence_disposition", "rerouting"}),
     )
     identity = ModelIdentity(
         provider_id=_require_str(f"{prefix}.provider_id", mapping.get("provider_id")),
@@ -257,6 +260,11 @@ def _record_from_dict(data: object, index: int) -> ModelRecord:
             deprecated_at=_fact(f"{prefix}.deprecated_at", mapping.get("deprecated_at"), _as_str),
             retirement_at=_fact(f"{prefix}.retirement_at", mapping.get("retirement_at"), _as_str),
             replacement=_fact(f"{prefix}.replacement", mapping.get("replacement"), _as_replacement),
+            rerouting=(
+                _fact(f"{prefix}.rerouting", mapping["rerouting"], _as_reroute)
+                if "rerouting" in mapping
+                else unverified_fact()
+            ),
             context_window=_fact(
                 f"{prefix}.context_window", mapping.get("context_window"), _as_context_window
             ),
@@ -424,6 +432,17 @@ def _as_identity(name: str, value: object) -> ModelIdentity:
 def _as_replacement(name: str, value: object) -> tuple[ModelIdentity, ...]:
     try:
         return replacement_identities_from_json(name, value)
+    except CatalogValidationError as exc:
+        raise CatalogDecodeError(str(exc)) from exc
+
+
+def _as_reroute(name: str, value: object) -> Reroute:
+    mapping = _require_object(name, value, frozenset({"target", "effective_from"}))
+    try:
+        return Reroute(
+            target=identity_from_mapping(f"{name}.target", mapping.get("target")),
+            effective_from=_optional_str(f"{name}.effective_from", mapping.get("effective_from")),
+        )
     except CatalogValidationError as exc:
         raise CatalogDecodeError(str(exc)) from exc
 

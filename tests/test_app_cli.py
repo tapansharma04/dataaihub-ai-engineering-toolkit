@@ -314,7 +314,7 @@ def test_unknown_text_does_not_present_detected_id_as_catalog_identity(
     code = main(["app", "check", str(project)])
     text = capsys.readouterr().out
     assert code == 0
-    assert "Catalog: (not an established catalog identity)" in text
+    assert "Not in the provider's saved catalog: 1 reference to 1 model ID" in text
+    assert "'missing-id' (1)" in text
     assert "Catalog: missing-id" not in text
-    assert "match: not_in_catalog" in text
     assert "samyak model update" in text

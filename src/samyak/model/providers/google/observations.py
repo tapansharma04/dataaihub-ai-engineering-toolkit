@@ -65,6 +65,8 @@ class GoogleModelObservation:
     deprecated_at: str | None = None
     retirement_at: str | None = None
     replacements: tuple[str, ...] | None = None
+    rerouted_to: str | None = None
+    rerouted_from: str | None = None
     context_window_tokens: int | None = None
     context_window_is_combined: bool = False
     max_input_tokens: int | None = None

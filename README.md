@@ -26,7 +26,7 @@ samyak model update all
 samyak view
 ```
 
-`samyak model update` is Samyak's **only network command**. It fetches official documentation over HTTPS and writes `models/catalog.json` under the local Samyak cache. No API key, account, or provider SDK is required. Browse the catalog in `samyak view` afterward; the viewer itself stays on loopback and does not refresh the catalog.
+`samyak model update` is Samyak's **only network command**. It fetches official documentation over HTTPS and writes `models/catalog.json` under the local Samyak cache. No API key, account, or provider SDK is required. If a provider changes its deprecation tables so that Samyak cannot read a model from one, the update names the section, keeps the data already saved for that provider, and exits with an error. Browse the catalog in `samyak view` afterward; the viewer itself stays on loopback and does not refresh the catalog.
 
 For **nvidia**, the catalog covers the hosted API at `integrate.api.nvidia.com`. NVIDIA removes retired models from its listings, so Samyak also reads each documented model's public endpoint specification, which keeps the retirement date. Display names come from the description published beside that specification; a model without one stays unnamed. An NVIDIA refresh makes about 300 small requests and can take several minutes. `samyak app check` attributes a model to NVIDIA when the file's OpenAI client uses that base URL, or when it imports `langchain_nvidia_ai_endpoints`.
 
@@ -96,6 +96,7 @@ workspace horizontally to inspect all selected columns.
 - Local model catalog from official Anthropic, Fireworks, Google, NVIDIA, OpenAI, and Together documentation
 - `samyak model update` for one serving source, or `samyak model update all` (the only network commands; no API key)
 - Offline model-catalog browsing in `samyak view` after a refresh
+- `samyak app check` to find deprecated and retired models in an application, with opt-in CI failure and a GitHub Action
 - `samyak model history` to inspect previously observed documented lifecycle changes (local; no network)
 - `samyak model query` for evidence-aware local capability queries over the saved model catalog
 
@@ -303,28 +304,156 @@ is explicitly not evidence that no capable model exists.
 
 ### Application Readiness
 
-`samyak app check PATH` inspects a local application project for model
-references, AI operations whose model identity cannot be established, and
-lifecycle findings from the saved Model Intelligence catalog. It analyzes
-Python, JSON, and TOML files only; generated, vendored, virtual-environment,
-and version-control directories are skipped.
+`samyak app check PATH` answers one question: will a model shutdown break this
+app? It finds model IDs in a local project and compares them with the saved
+Model Intelligence catalog.
 
 ```bash
+samyak model update openai
 samyak app check ./my-ai-service
 samyak app check ./my-ai-service --format json --output app-readiness.json
 ```
 
-The supported formats are `text` and `json`. The command reads source files
-one at a time and reads the local catalog when it is present. It is offline and
-read-only: it does not execute application code, inspect provider accounts,
-call provider APIs, refresh the catalog, or inspect unsupported file types.
-Binary, oversized, unparsable, and out-of-scope files are reported as notices
-or skipped; they are not silently treated as evidence.
+Each deprecated or retired model is listed with its retirement date, the days
+remaining, and the documented replacement. Application code comes first, then the
+soonest shutdown.
 
-Catalog matches can be established, resolved, ambiguous, or absent. A finding
-about lifecycle reflects the saved catalog evidence, not a guarantee about an
-account, region, deployment, runtime path, or application readiness. Finding
-counts are inventory, not a readiness score.
+**Rerouted models.** Some providers keep an old model ID working and answer it with
+another model, as Google does for `gemini-2.5-flash`. Samyak reports these as
+rerouted, not shut down: "Requests are now answered by X. Calls still work, but
+output, price and limits may change." The replacement shown is the model that now
+answers. A model is rerouted only when the provider's page says so. If the page gives
+a start date that has not arrived, the report says so instead.
+
+The check is offline and read-only. It never executes the project's code, calls a
+provider, or refreshes the catalog.
+
+**What it reads**
+
+| Files | How model IDs are found |
+| --- | --- |
+| Python | `model=` arguments and `"model"` keys, plus any other string that is exactly a catalog ID |
+| JSON, TOML | `model`, `model_id`, and `model_name`, plus exact catalog IDs under other keys that name a model |
+| YAML, `.env` files, JavaScript/TypeScript, Go, shell | Values that are exactly a catalog ID |
+
+In YAML, a quoted fallback in a GitHub Actions expression is matched too, such as
+`${{ vars.LLM_MODEL || 'openai/gpt-4o-mini' }}`.
+
+Some IDs are also everyday words. An ID with no digit, hyphen, slash, or colon, such
+as the retired `ada` and `curie`, is matched only as the value of a `model`,
+`model_id`, or `model_name` setting. A two-character ID such as `o3` needs a name that
+mentions a model, a provider import, or a longer model ID in the same file.
+
+Comments, comparisons such as `model == "gpt-4o"`, mapping keys, and prose are
+ignored. From `.env` files and the other exact-match formats, only a matched model
+ID and its key name are kept; no other value is stored or printed. Generated,
+vendored, virtual-environment, and version-control directories are skipped.
+Markdown is not read.
+
+**Confidence**
+
+| Confidence | Meaning |
+| --- | --- |
+| `high` | The source file shows the provider, for example through an SDK import |
+| `medium` | The provider was inferred because the ID matches one catalog record |
+| `low` | Another host may serve the model: an open-weight name such as `org/model`, a path that names Azure, Bedrock, Vertex AI, SageMaker, or OpenRouter, a Python file that also creates an Azure client, or a file that uses a different provider's SDK |
+
+An inferred provider is never presented as established. IDs listed by several
+providers are reported separately as ambiguous, without a lifecycle. Models that
+are not in the catalog are summarized in text output; JSON lists every one.
+Placeholders such as `n/a` are ignored.
+
+Findings are also labeled `application`, `test`, `example`, or `documentation`,
+judged from the file path. Benchmarks count as `test`.
+
+**Old data.** When a provider's saved records are more than 14 days old, the report
+warns, shows their age, and gives the refresh command. Age is tracked per provider,
+because refreshing one does not refresh the others.
+
+#### Failing a CI build
+
+Findings do not change the exit code unless you ask:
+
+```bash
+samyak app check . --fail-on retired
+samyak app check . --fail-on rerouted
+samyak app check . --fail-on deprecated
+samyak app check . --fail-within 30
+```
+
+- `--fail-on retired` matches models that are already shut down, including
+  deprecated ones whose retirement date has arrived. It does not match rerouted ones.
+- `--fail-on rerouted` matches those, and models whose requests another model already
+  answers.
+- `--fail-on deprecated` matches those and every other deprecated or rerouted model.
+- `--fail-within DAYS` matches models that are shut down or will be within `DAYS`
+  days. A deprecated model with no documented date does not match.
+- Combined options fail when either one matches.
+- Only `high` and `medium` confidence findings in application code count. Add
+  `--fail-include-non-app` to include tests, benchmarks, examples, and docs.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Completed; nothing matched the fail options, or none were set |
+| `1` | Findings matched a fail option |
+| `2` | Invalid input, or a fail option was set but there was no usable catalog or the file limit was reached |
+| `3` | Unexpected failure |
+
+An outdated catalog warns but does not fail the run.
+
+#### GitHub Action
+
+The Action refreshes the providers you choose, then runs the check:
+
+```yaml
+name: Model shutdowns
+on:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+permissions:
+  contents: read
+jobs:
+  samyak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: tapansharma04/dataaihub-ai-engineering-toolkit@main
+        with:
+          providers: openai anthropic
+          fail-on: retired
+          fail-within: "30"
+```
+
+Pin a release tag or commit instead of `main` once one includes the Action.
+
+| Input | Default | Purpose |
+| --- | --- | --- |
+| `path` | `.` | Directory to check |
+| `providers` | `openai anthropic google` | Providers to refresh; models from others are not checked |
+| `fail-on` | `retired` | `retired`, `rerouted`, `deprecated`, or empty |
+| `fail-within` | `30` | Days, or empty |
+| `include-non-app` | `false` | Let tests, examples, and docs fail the check |
+| `python-version` | `3.12` | Python used to run Samyak |
+
+Adding `nvidia` makes the refresh several minutes longer. If a refresh fails, the
+job fails instead of checking against missing data.
+
+#### What it cannot tell you
+
+- A finding means the ID appears in the project, not that a request uses it. Lists
+  of supported models and price tables can be reported.
+- Model IDs built at runtime, or read from a database or a remote service, are not
+  found. Neither are SDK constants such as Go's `openai.GPT4o`.
+- When a file imports only one provider's SDK but uses another provider's model ID,
+  another service may be serving the model. Samyak reports the model's status at `low`
+  confidence, which never fails CI. An ID listed by several other providers is reported
+  as unknown.
+- Azure, Bedrock, Vertex AI, SageMaker, and OpenRouter set their own retirement
+  dates, which Samyak does not track. An ID passed to an Azure client or an
+  `azure_deployment` setting is therefore not a finding. If its own provider is
+  retiring it, a `MODEL_ON_OTHER_HOST` notice lists where it is used.
+- Finding counts are inventory, not a readiness score.
 
 ### Model export
 
@@ -531,6 +660,7 @@ Controlled detection validation covers empty documents, exact duplicates, size o
 - 0.4.2 reads Google AI Studio's December 2026 documentation format: HTML tables, `{#id}` heading anchors, `[**label**](url)` capability labels, and `not-supported` status text. Earlier Samyak versions fail the Google refresh against those pages with "Google models index did not list any Gemini API models".
 - 0.4.3 retires a Google model from a model page only through a version-list entry such as `Shut down: \`id\``. Earlier versions also took the first model id after the words "shut down" in prose, so a page saying a model "was shut down … use `lyria-4`" marked the recommended replacement as retired.
 - 0.5.0 adds **nvidia** as a serving source. `samyak model update all` now refreshes six providers and takes correspondingly longer.
+- Unreleased: retired OpenAI models are read from the current "Past deprecations" table, Anthropic's undated IDs are saved as aliases where its page states them, and rerouted Gemini models are no longer recorded as retired. Run `samyak model update` after upgrading. Older Samyak versions cannot read a catalog that contains the new `rerouting` fact.
 
 ## Samyak by DataAIHub
 

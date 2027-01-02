@@ -146,6 +146,15 @@ null and provenance, and it is not an empty array. `conflict` keeps `value`
 null and stores each competing array of identity objects on `claims`, with
 that claim's provenance.
 
+`rerouting` is an optional catalog fact. It is present only when the provider
+documents that it answers requests for this model with another one; a row
+without it makes no such claim. A known value has `target`, an identity object,
+and `effective_from`, an ISO date, or null when the provider states none. Calls
+to a rerouted model keep working, so its lifecycle is not `retired`, and
+`replacement` holds the same target. Importers written before this fact existed
+should ignore it. The schema versions are unchanged because every other field
+keeps its meaning.
+
 ## How a fact value is selected
 
 Export schema 1 is unchanged. The export embeds the catalog after selection.

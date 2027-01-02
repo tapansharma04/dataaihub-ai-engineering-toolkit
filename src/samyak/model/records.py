@@ -15,6 +15,7 @@ from samyak.model.facts import (
     FactStatus,
     LifecycleState,
     Modality,
+    Reroute,
     identity_from_mapping,
     unverified_fact,
     validate_iso_date,
@@ -46,6 +47,7 @@ RECORD_FACT_NAMES: tuple[str, ...] = (
     "deprecated_at",
     "retirement_at",
     "replacement",
+    "rerouting",
     "context_window",
     "max_input_tokens",
     "max_output_tokens",
@@ -74,6 +76,7 @@ class ModelRecord:
     deprecated_at: Fact[str] = field(default_factory=_UNVERIFIED)
     retirement_at: Fact[str] = field(default_factory=_UNVERIFIED)
     replacement: Fact[tuple[ModelIdentity, ...]] = field(default_factory=_UNVERIFIED)
+    rerouting: Fact[Reroute] = field(default_factory=_UNVERIFIED)
     context_window: Fact[ContextWindow] = field(default_factory=_UNVERIFIED)
     max_input_tokens: Fact[int] = field(default_factory=_UNVERIFIED)
     max_output_tokens: Fact[int] = field(default_factory=_UNVERIFIED)
@@ -153,6 +156,10 @@ class ModelRecord:
         # uncertainty on a read/write round trip rather than certifying it.
         if self.evidence_disposition is not None:
             result["evidence_disposition"] = self.evidence_disposition.value
+        # Optional in schema v1: present only when a provider documents rerouting,
+        # so other records are unchanged and older catalogs still load.
+        if self.rerouting.status is not FactStatus.NOT_VERIFIED:
+            result["rerouting"] = self.rerouting.to_dict(lambda value: value.to_dict())
         return result
 
 
@@ -174,6 +181,7 @@ def validate_model_record(record: ModelRecord) -> None:
     _typed_fact("deprecated_at", record.deprecated_at, lambda n, v: validate_iso_date(n, v))
     _typed_fact("retirement_at", record.retirement_at, lambda n, v: validate_iso_date(n, v))
     _typed_fact("replacement", record.replacement, _require_identity_tuple)
+    _typed_fact("rerouting", record.rerouting, _require_reroute)
     _typed_fact("context_window", record.context_window, _require_context_window)
     _typed_fact("max_input_tokens", record.max_input_tokens, _require_positive_int)
     _typed_fact("max_output_tokens", record.max_output_tokens, _require_positive_int)
@@ -194,6 +202,12 @@ def validate_model_record(record: ModelRecord) -> None:
         record.replacement.value or ()
     ):
         raise CatalogValidationError("replacement must not include the model itself")
+    if (
+        record.rerouting.status is FactStatus.KNOWN
+        and record.rerouting.value is not None
+        and record.rerouting.value.target == record.identity
+    ):
+        raise CatalogValidationError("rerouting must not target the model itself")
     _validate_lifecycle_dates(record)
 
 
@@ -293,6 +307,12 @@ def _require_context_window(name: str, value: object) -> ContextWindow:
 def _require_identity(name: str, value: object) -> ModelIdentity:
     if not isinstance(value, ModelIdentity):
         raise CatalogValidationError(f"{name} must be a ModelIdentity when known")
+    return value
+
+
+def _require_reroute(name: str, value: object) -> Reroute:
+    if not isinstance(value, Reroute):
+        raise CatalogValidationError(f"{name} must be a Reroute when known")
     return value
 
 

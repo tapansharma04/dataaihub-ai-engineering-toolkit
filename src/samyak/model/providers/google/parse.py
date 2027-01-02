@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 from samyak.model.identity import IdentityKind
 from samyak.model.markdown import (
     code_spans,
+    has_unread_table,
     markdown_links,
     normalize_heading,
     pipe_tables,
@@ -41,6 +42,19 @@ from samyak.model.providers.google.observations import (
 from samyak.model.providers.google.sources import CapturedSource, GoogleSourceType
 
 _MODEL_ID = re.compile(r"^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)+$")
+_EFFECTIVE = r"(?:\beffective\s+(?P<date>[A-Za-z]+ \d{1,2}, \d{4}),?\s+)?"
+_TARGET = r"(?:the (?:replacement )?model,? )?`(?P<target>[^`]+)`"
+# Only a direct statement counts. Words that negate routing cannot fit either form.
+_REROUTES_MODEL = re.compile(
+    _EFFECTIVE + r"API requests to `(?P<source>[^`]+)`(?: from existing projects)?"
+    r"(?: are| will(?: be)?)?(?: now)?(?: automatically)? (?:re)?rout(?:e|es|ed) to " + _TARGET,
+    re.IGNORECASE,
+)
+_REROUTES_ENDPOINT = re.compile(
+    _EFFECTIVE + r"the endpoint (?:(?:is not shutting down|stays active) and )?"
+    r"(?:now )?automatically (?:re)?routes (?:API )?requests to " + _TARGET,
+    re.IGNORECASE,
+)
 _MODEL_PAGE_PATH = re.compile(
     r"^/docs/models/([^/]+?)(?:\.md)?$",
     re.IGNORECASE,
@@ -423,18 +437,72 @@ def _parse_deprecations(source: CapturedSource) -> tuple[GoogleModelObservation,
             listing = "current"
         elif heading.endswith("models") or heading == "":
             listing = "schedule"
+        describes_models = heading.endswith("models") or heading.startswith(
+            ("upcoming", "past", "current")
+        )
+        title = _visible_text(_strip_heading_ids(section.title)) or "Deprecations"
+        if describes_models and _has_unread_google_table(section.body):
+            raise _unread_section(title)
         for table in _google_tables(section.body):
-            observations.extend(
-                _deprecation_table_observations(
-                    table,
-                    source=ref,
-                    listing=listing,
-                    retired_listing=retired_scope_level is not None,
-                )
+            found = _deprecation_table_observations(
+                table,
+                source=ref,
+                listing=listing,
+                retired_listing=retired_scope_level is not None,
             )
+            names_models = "model" in {_header_key(key) for key in table[0]}
+            if not found and (describes_models or names_models):
+                raise _unread_section(title)
+            observations.extend(found)
     if not observations:
         raise GoogleParseError("Google deprecations page did not list any models")
     return tuple(observations)
+
+
+def _unread_section(title: str) -> GoogleParseError:
+    return GoogleParseError(
+        f'Google deprecations section "{title}" has a table but no model could be read from it'
+    )
+
+
+def _has_unread_google_table(text: str) -> bool:
+    """Directive and HTML tables have their own strict readers; check the rest."""
+    lines = [
+        line
+        for line in text.split("\n")
+        if not re.search(r"<table\b|\{%\s*table\b", line, re.IGNORECASE)
+    ]
+    return has_unread_table("\n".join(lines))
+
+
+def _plain_statement(text: str) -> str:
+    """Join wrapped and quoted lines, and keep the code label of each link."""
+    unquoted = re.sub(r"^\s*(?:>\s?)+", "", text, flags=re.MULTILINE)
+    return " ".join(_LINK.sub(r"\1", unquoted).split())
+
+
+def _stated_reroute(text: str, model_id: str, *, sole: bool) -> tuple[str, str | None] | None:
+    """Return the documented reroute target and start date for one model id.
+
+    "The endpoint" names no model, so it counts only where ``model_id`` is the
+    sole subject. Two different targets are not a statement to choose from.
+    """
+    statement = _plain_statement(text)
+    matches = [
+        match for match in _REROUTES_MODEL.finditer(statement) if match["source"] == model_id
+    ]
+    if sole:
+        matches.extend(_REROUTES_ENDPOINT.finditer(statement))
+    found: dict[str, str | None] = {}
+    for match in matches:
+        target = _require_model_id(match["target"], required=False)
+        if target is None or target == model_id:
+            continue
+        dated = _ENGLISH_DATE.fullmatch(match["date"]) if match["date"] else None
+        found[target] = found.get(target) or (_english_date(dated) if dated else None)
+    if len(found) != 1:
+        return None
+    return next(iter(found.items()))
 
 
 def _deprecation_table_observations(
@@ -456,13 +524,22 @@ def _deprecation_table_observations(
         for model_id in model_ids:
             # A note such as "None (`x` was shut down ...)" names the model itself.
             own_replacements = tuple(item for item in replacements if item != model_id)
+            reroute = _stated_reroute(
+                cells.get("recommended replacement", ""), model_id, sole=len(model_ids) == 1
+            )
+            lifecycle = GoogleLifecycle.RETIRED if retired_listing else None
+            if reroute is not None:
+                own_replacements = (reroute[0],)
+                lifecycle = GoogleLifecycle.DEPRECATED if retired_listing else None
             observations.append(
                 GoogleModelObservation(
                     provider_model_id=model_id,
                     source=source,
                     deprecation_listing=listing,
-                    lifecycle=GoogleLifecycle.RETIRED if retired_listing else None,
+                    lifecycle=lifecycle,
                     replacements=own_replacements or None,
+                    rerouted_to=reroute[0] if reroute else None,
+                    rerouted_from=reroute[1] if reroute else None,
                 )
             )
     return tuple(observations)
@@ -499,10 +576,13 @@ def _parse_model_page(source: CapturedSource) -> tuple[GoogleModelObservation, .
     identity_kind = IdentityKind.ALIAS if alias_target is not None else IdentityKind.CANONICAL
     page_api_access = warning_lifecycle is not GoogleLifecycle.RETIRED
     for model_id in model_ids:
+        reroute = _stated_reroute(body, model_id, sole=len(model_ids) == 1)
         extras.append(
             GoogleModelObservation(
                 provider_model_id=model_id,
                 source=ref,
+                rerouted_to=reroute[0] if reroute else None,
+                rerouted_from=reroute[1] if reroute else None,
                 identity_kind=identity_kind if model_id == primary else IdentityKind.CANONICAL,
                 display_name=display_name,
                 aliases=alias_ids or None if model_id == primary else None,

@@ -108,6 +108,8 @@ def _application_identity(
     observation: Observation,
     resolution: Resolution | None,
 ) -> ApplicationIdentityState:
+    if resolution is not None and resolution.names_other_provider:
+        return ApplicationIdentityState.CANDIDATE
     if observation.provider_id is not None:
         return ApplicationIdentityState.ESTABLISHED
     if resolution is None:
@@ -133,7 +135,8 @@ def _dependency_from_group(
             key=inventory_operation_sort_key,
         )
     )
-    provider_id = first.provider_id
+    established = group.state is ApplicationIdentityState.ESTABLISHED
+    provider_id = first.provider_id if established else None
     samyak_id: str | None = None
     match_kind = None if resolution is None else resolution.match_kind
     if (
