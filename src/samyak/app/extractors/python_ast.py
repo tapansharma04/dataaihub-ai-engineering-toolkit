@@ -25,13 +25,16 @@ from samyak.app.extractors.text_scan import (
     is_short_id,
     known_ids_in,
 )
+from samyak.app.extractors.usage import UsageClassifier, call_symbol, constant_usage
 from samyak.app.models import (
+    ACTIVE_USAGES,
     AiOperationKind,
     ApplicationIdentityState,
     EvidenceType,
     ResolutionMethod,
     SourceLocation,
     UnboundReason,
+    Usage,
 )
 from samyak.app.observations import Observation, ObservationKind, sort_observations
 
@@ -63,7 +66,7 @@ def extract_python_observations(
     tree = ast.parse(source, filename=relative_path)
     visitor = _Extractor(relative_path, tree)
     visitor.visit(tree)
-    if known is not None and _mentions_known_id(source, known):
+    if known is not None and mentions_known_id(source, known):
         visitor.add_known_strings(tree, known)
     return visitor.finish()
 
@@ -86,6 +89,11 @@ class _Extractor(ast.NodeVisitor):
     def _bindings(self) -> ConstantBindingTable:
         """Built on first use: it needs its own tree walk, and most files never ask."""
         return collect_constant_bindings(self._path, self._tree)
+
+    @cached_property
+    def _usages(self) -> UsageClassifier:
+        """Built on first use, like the bindings."""
+        return UsageClassifier(self._path, self._tree)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -133,7 +141,7 @@ class _Extractor(ast.NodeVisitor):
         if is_azure_setting(name):
             self._mark_azure(value)
         if isinstance(value, ast.Call):
-            is_azure = _call_symbol(value.func) in _AZURE_CLIENT_NAMES
+            is_azure = call_symbol(value.func) in _AZURE_CLIENT_NAMES
             self._client_names.setdefault(name, set()).add(is_azure)
 
     def _mark_azure(self, value: ast.expr) -> None:
@@ -149,7 +157,7 @@ class _Extractor(ast.NodeVisitor):
                 self._emit_dict_slot(keyword.arg, keyword.value)
             self.generic_visit(node)
             return
-        symbol = _call_symbol(node.func)
+        symbol = call_symbol(node.func)
         if symbol in _AZURE_CLIENT_NAMES:
             self._openai_client_providers.add(PROVIDER_AZURE)
             for argument in (*node.args, *(item.value for item in node.keywords)):
@@ -212,6 +220,7 @@ class _Extractor(ast.NodeVisitor):
     def _emit_call_slot(self, key: str, value_node: ast.expr, symbol: str | None) -> None:
         literal = _string_constant(value_node)
         if literal is not None:
+            usage, setting = self._usages.classify(value_node, literal)
             self._observations.append(
                 Observation(
                     kind=ObservationKind.MODEL_REFERENCE,
@@ -224,6 +233,9 @@ class _Extractor(ast.NodeVisitor):
                         symbol=symbol,
                         config_key=key,
                     ),
+                    usage=usage,
+                    setting=setting,
+                    in_azure_scope=self._usages.in_azure_scope(value_node),
                 )
             )
             return
@@ -256,6 +268,7 @@ class _Extractor(ast.NodeVisitor):
             return
         literal = _string_constant(value_node)
         if literal is not None:
+            usage, setting = self._usages.classify(value_node, literal)
             self._observations.append(
                 Observation(
                     kind=ObservationKind.MODEL_REFERENCE,
@@ -267,6 +280,9 @@ class _Extractor(ast.NodeVisitor):
                         line_end=_end_lineno(value_node),
                         config_key=key,
                     ),
+                    usage=usage,
+                    setting=setting,
+                    in_azure_scope=self._usages.in_azure_scope(value_node),
                 )
             )
             return
@@ -306,6 +322,10 @@ class _Extractor(ast.NodeVisitor):
         binding = self._bindings.resolve(value_node.id)
         if binding is None:
             return False
+        usage, setting = self._usages.classify(value_node, binding.value)
+        if usage in {Usage.OPTION, Usage.OTHER}:
+            # The constant can still be a default, wherever else it is listed.
+            usage = constant_usage(binding.name, binding.value)
         self._observations.append(
             Observation(
                 kind=ObservationKind.MODEL_REFERENCE,
@@ -321,6 +341,8 @@ class _Extractor(ast.NodeVisitor):
                 expression=value_node.id,
                 resolution_method=ResolutionMethod.SAME_FILE_CONSTANT,
                 resolution_source=binding.location,
+                usage=usage,
+                setting=setting,
             )
         )
         return True
@@ -338,31 +360,43 @@ class _Extractor(ast.NodeVisitor):
         # a provider import, or a longer id in the same file to count as one.
         supported = bool(self._imported_providers)
         short: list[Observation] = []
+        matches: list[tuple[ast.Constant, str | None, str, Usage, str | None]] = []
         for node, value in strings.found:
             key = strings.settings.get(id(node))
-            for model_id in known_ids_in(value, known, key):
-                if (node.lineno, model_id) in covered:
-                    continue
-                covered.add((node.lineno, model_id))
-                unsure = key is None and is_short_id(model_id)
-                supported = supported or not unsure
-                (short if unsure else self._observations).append(
-                    Observation(
-                        kind=ObservationKind.MODEL_REFERENCE,
-                        location=SourceLocation(
-                            path=self._path,
-                            evidence_type=EvidenceType.PYTHON_LITERAL,
-                            detected_value=model_id,
-                            line_start=node.lineno,
-                            line_end=_end_lineno(node),
-                        ),
-                        provider_id=(
-                            PROVIDER_AZURE
-                            if (node.lineno, node.col_offset) in self._azure_values
-                            else None
-                        ),
-                    )
+            model_ids = known_ids_in(value, known, key)
+            for model_id in model_ids:
+                usage, setting = self._usages.classify(node, model_id)
+                if len(model_ids) > 1 and usage in ACTIVE_USAGES:
+                    usage = Usage.OPTION
+                matches.append((node, key, model_id, usage, setting))
+        # One line can hold an id twice, e.g. as a tokenizer name and as a default.
+        matches.sort(key=lambda item: item[3] not in ACTIVE_USAGES)
+        for node, key, model_id, usage, setting in matches:
+            if (node.lineno, model_id) in covered:
+                continue
+            covered.add((node.lineno, model_id))
+            unsure = key is None and is_short_id(model_id)
+            supported = supported or not unsure
+            (short if unsure else self._observations).append(
+                Observation(
+                    kind=ObservationKind.MODEL_REFERENCE,
+                    location=SourceLocation(
+                        path=self._path,
+                        evidence_type=EvidenceType.PYTHON_LITERAL,
+                        detected_value=model_id,
+                        line_start=node.lineno,
+                        line_end=_end_lineno(node),
+                    ),
+                    provider_id=(
+                        PROVIDER_AZURE
+                        if (node.lineno, node.col_offset) in self._azure_values
+                        else None
+                    ),
+                    usage=usage,
+                    setting=setting,
+                    in_azure_scope=self._usages.in_azure_scope(node),
                 )
+            )
 
         if supported or any(
             item.kind is ObservationKind.MODEL_REFERENCE for item in self._observations
@@ -389,19 +423,7 @@ class _Extractor(ast.NodeVisitor):
                 and item.provider_id is None
                 and unique_provider is not None
             ):
-                attached.append(
-                    Observation(
-                        kind=item.kind,
-                        location=item.location,
-                        provider_id=unique_provider,
-                        identity_state=item.identity_state,
-                        unbound_reason=item.unbound_reason,
-                        expression=item.expression,
-                        operation_kind=item.operation_kind,
-                        resolution_method=item.resolution_method,
-                        resolution_source=item.resolution_source,
-                    )
-                )
+                attached.append(replace(item, provider_id=unique_provider))
                 continue
             attached.append(item)
         return sort_observations(attached)
@@ -420,7 +442,7 @@ class _Extractor(ast.NodeVisitor):
         return False
 
 
-def _mentions_known_id(source: str, known: KnownModelId) -> bool:
+def mentions_known_id(source: str, known: KnownModelId) -> bool:
     """Cheap text check that avoids another tree walk for most files."""
     return any(known(word.strip(".:/-")) for word in set(_ID_WORD.findall(source)))
 
@@ -625,14 +647,6 @@ def _dotted_name(node: ast.expr) -> str | None:
     if not isinstance(node, ast.Name):
         return None
     return ".".join([node.id, *reversed(parts)])
-
-
-def _call_symbol(func: ast.expr) -> str | None:
-    if isinstance(func, ast.Name):
-        return func.id
-    if isinstance(func, ast.Attribute):
-        return func.attr
-    return None
 
 
 def _is_dict_constructor(func: ast.expr) -> bool:

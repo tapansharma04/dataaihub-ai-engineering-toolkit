@@ -12,3 +12,7 @@ ENGINE_EXIT_CODE = 3
 
 class AppPathError(ValueError):
     """Raised when the application project path is invalid."""
+
+
+class AppCatalogError(ValueError):
+    """Raised when a command cannot work without a saved model catalog."""

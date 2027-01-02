@@ -65,6 +65,20 @@ class PathContext(StrEnum):
     DOCUMENTATION = "documentation"
 
 
+class Usage(StrEnum):
+    """How Python source uses a model id. ``other`` covers everything unclear."""
+
+    DEFAULT = "default"
+    CALL = "call"
+    OPTION = "option"
+    TOKENIZER = "tokenizer"
+    OTHER = "other"
+
+
+# Usages that can send a request without anyone choosing the model again.
+ACTIVE_USAGES = frozenset({Usage.DEFAULT, Usage.CALL})
+
+
 class ProviderBasis(StrEnum):
     """Why a finding names a provider. Only ``source`` establishes one."""
 
@@ -367,6 +381,12 @@ class AppFinding:
     resolution_source: SourceLocation | None = None
     reference_expression: str | None = None
     path_context: PathContext = PathContext.APPLICATION
+    usage: Usage | None = None
+
+    @property
+    def is_passive(self) -> bool:
+        """Known not to be a default or call. Files other than Python are unclassified."""
+        return self.usage is not None and self.usage not in ACTIVE_USAGES
 
     @property
     def is_lifecycle(self) -> bool:
@@ -420,6 +440,7 @@ class AppFinding:
             "why_it_matters": self.why_it_matters,
             "recommendation": self.recommendation,
             "path_context": self.path_context.value,
+            "usage": None if self.usage is None else self.usage.value,
             "evidence": self.evidence.to_dict(),
         }
         if self.catalog_evidence is not None:
@@ -432,7 +453,8 @@ class AppFinding:
 
 
 def finding_sort_key(finding: AppFinding) -> tuple[object, ...]:
-    """Most urgent first: application code, then shut down, rerouted, and soonest shutdown.
+    """Most urgent first: application code, then defaults and calls, then shut down,
+    rerouted, and soonest shutdown.
 
     Unknown and ambiguous rows come last. Ties fall back to path and line.
     """
@@ -442,6 +464,7 @@ def finding_sort_key(finding: AppFinding) -> tuple[object, ...]:
         not finding.is_lifecycle,
         finding.path_context is not PathContext.APPLICATION,
         finding.confidence is Confidence.LOW,
+        finding.is_passive,
         not finding.is_shut_down,
         not finding.is_rerouted,
         days is None,

@@ -16,6 +16,7 @@ from samyak.app.models import (
     ResolutionMethod,
     SourceLocation,
     UnboundReason,
+    Usage,
 )
 
 
@@ -36,6 +37,9 @@ class Observation:
     apply only to ``ai_operation`` rows; they are not model ids. ``operation_kind`` is set
     only on AI operations (currently ``model_inference``). ``possible_host`` names
     another service the same file calls, when it is not proven to serve this model.
+    ``usage`` is set for Python model references; ``setting`` is the name of the
+    parameter, field, or variable the id is given to, when there is one.
+    ``in_azure_scope`` marks ids inside a call, function, or class named after Azure.
     """
 
     kind: ObservationKind
@@ -48,6 +52,9 @@ class Observation:
     resolution_method: ResolutionMethod | None = None
     resolution_source: SourceLocation | None = None
     possible_host: str | None = None
+    usage: Usage | None = None
+    setting: str | None = None
+    in_azure_scope: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -69,6 +76,10 @@ class Observation:
             payload["resolution_source"] = self.resolution_source.to_dict()
         if self.possible_host is not None:
             payload["possible_host"] = self.possible_host
+        if self.usage is not None:
+            payload["usage"] = self.usage.value
+        if self.setting is not None:
+            payload["setting"] = self.setting
         return payload
 
 

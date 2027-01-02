@@ -68,6 +68,16 @@ def classify_path(relative_path: str) -> PathContext:
     return PathContext.APPLICATION
 
 
+def classify_package_path(relative_path: str) -> PathContext:
+    """Like ``classify_path``, for a file inside an installed package.
+
+    An ``evals`` or ``spec`` folder there is normally the product, not its tests.
+    """
+    parts = PurePosixPath(relative_path).parts
+    kept = [part for part in parts[:-1] if part.lower() not in {"evals", "spec"}]
+    return classify_path("/".join([*kept, *parts[-1:]]))
+
+
 def names_other_host(relative_path: str) -> bool:
     """Whether the path names a cloud host that sets its own model retirement dates."""
     return _OTHER_HOST.search(relative_path.lower()) is not None

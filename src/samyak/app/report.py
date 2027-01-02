@@ -49,13 +49,13 @@ _MAX_NOTICE_CHARS = 600
 def render_app_report(report: AppReport, fmt: str) -> str:
     """Render ``report`` as ``text`` or ``json``."""
     if fmt == "json":
-        return _encodable(render_json_report(report))
+        return encodable(render_json_report(report))
     if fmt == "text":
-        return _encodable(render_text_report(report))
+        return encodable(render_text_report(report))
     raise ValueError(f"Unsupported report format: {fmt}")
 
 
-def _encodable(text: str) -> str:
+def encodable(text: str) -> str:
     """Escape lone surrogates, which scanned source can contain but UTF-8 cannot.
 
     The ``\\udXXX`` form is also a valid JSON escape.
@@ -112,10 +112,10 @@ def render_text_report(report: AppReport) -> str:
             "a readiness score.",
         ]
     )
-    return "\n".join(_printable(line) for line in lines) + "\n"
+    return "\n".join(printable(line) for line in lines) + "\n"
 
 
-def _printable(line: str) -> str:
+def printable(line: str) -> str:
     """Escape control and bidirectional characters that scanned files could plant."""
     if line.isprintable():
         return line
@@ -237,7 +237,7 @@ def _render_models(dependencies: tuple[ModelDependency, ...]) -> list[str]:
         lines.append("")
     hidden = len(dependencies) - _MAX_INVENTORY_MODELS
     if hidden > 0:
-        lines.extend([f"  {_count(hidden, 'more model')} in the JSON report", ""])
+        lines.extend([f"  {count_noun(hidden, 'more model')} in the JSON report", ""])
     return lines
 
 
@@ -398,7 +398,8 @@ def _render_findings(findings: tuple[AppFinding, ...], *, catalog_present: bool)
     primary = [item for item in lifecycle if _is_primary(item)]
     if primary:
         groups = _finding_groups(primary)
-        lines.extend(["", "Application code, soonest shutdown first", _shutdown_summary(groups)])
+        heading = "Application code, defaults and calls first, then soonest shutdown"
+        lines.extend(["", heading, _shutdown_summary(groups)])
         for group in groups:
             lines.extend(_render_finding(group[0]))
             lines.extend(_render_other_locations(group[1:]))
@@ -438,9 +439,9 @@ _SECONDARY_SECTIONS: tuple[tuple[str, Callable[[AppFinding], bool]], ...] = (
 
 def _finding_groups(findings: list[AppFinding]) -> list[list[AppFinding]]:
     """Group repeated references to one model, keeping the report's order."""
-    groups: dict[tuple[str, str, str], list[AppFinding]] = {}
+    groups: dict[tuple[str, str, str, bool], list[AppFinding]] = {}
     for item in findings:
-        key = (item.code, item.evidence.detected_value, item.message)
+        key = (item.code, item.evidence.detected_value, item.message, item.is_passive)
         groups.setdefault(key, []).append(item)
     return list(groups.values())
 
@@ -460,18 +461,19 @@ def _shutdown_summary(groups: list[list[AppFinding]]) -> str:
         parts[1] += f" (next shutdown {min(dates)})"
     if rerouted:
         parts.insert(1, f"{rerouted} rerouted to another model")
-    return f"  {_count(len(models), 'model')} affected: {', '.join(parts)}"
+    return f"  {count_noun(len(models), 'model')} affected: {', '.join(parts)}"
 
 
 def _render_other_locations(others: list[AppFinding]) -> list[str]:
     if not others:
         return []
-    lines = ["", f"      Also at {_count(len(others), 'more location')}:"]
+    lines = ["", f"      Also at {count_noun(len(others), 'more location')}:"]
     for item in others[:_MAX_LOCATIONS]:
         location = item.evidence
         pointer = _location_pointer(location.path, location.line_start, location.line_end)
         key = "" if location.config_key is None else f"  {location.config_key}"
-        lines.append(f"      - {pointer}{key}")
+        usage = "" if item.usage is None else f"  ({item.usage.value})"
+        lines.append(f"      - {pointer}{key}{usage}")
     if len(others) > _MAX_LOCATIONS:
         lines.append(f"      - {len(others) - _MAX_LOCATIONS} more in the JSON report")
     return lines
@@ -486,10 +488,10 @@ def _compact_line(group: list[AppFinding]) -> str:
         when = f", {_retirement_text(evidence)}"
     if first.code == FINDING_MODEL_REFERENCE_REROUTED and evidence is not None:
         state = _reroute_text(evidence)
-    files = _count(len({item.evidence.path for item in group}), "file")
+    files = count_noun(len({item.evidence.path for item in group}), "file")
     return (
         f"  {first.evidence.detected_value}: {state}{when}; "
-        f"{_count(len(group), 'reference')} in {files}, first {_finding_pointer(first)}"
+        f"{count_noun(len(group), 'reference')} in {files}, first {_finding_pointer(first)}"
     )
 
 
@@ -512,8 +514,8 @@ def _reroute_text(evidence: CatalogEvidence) -> str:
     return f"rerouted to {evidence.rerouted_to_samyak_id} from {start}"
 
 
-def _count(number: int, noun: str) -> str:
-    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+def count_noun(number: int, noun: str, plural: str | None = None) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {plural or noun + 's'}"
 
 
 def _render_unclassified(findings: tuple[AppFinding, ...]) -> list[str]:
@@ -543,8 +545,8 @@ def _render_unclassified(findings: tuple[AppFinding, ...]) -> list[str]:
         lines.extend(
             [
                 "",
-                f"{heading}: {_count(counts.total(), 'reference')} to "
-                f"{_count(len(counts), 'model ID')}",
+                f"{heading}: {count_noun(counts.total(), 'reference')} to "
+                f"{count_noun(len(counts), 'model ID')}",
                 f"  {shown}",
                 f"  {advice} Every location is in the JSON report.",
             ]
@@ -558,8 +560,10 @@ def _render_finding(finding: AppFinding) -> list[str]:
         f"{finding.severity.value}  {finding.title}",
         f"      Code: {finding.code}",
         f"      Confidence: {finding.confidence.value}",
-        "",
     ]
+    if finding.usage is not None:
+        lines.append(f"      Usage: {finding.usage.value}")
+    lines.append("")
     lines.extend(_format_source(finding.evidence, expression=finding.reference_expression))
     if finding.resolution_source is not None:
         lines.extend(_format_resolution(finding.resolution_source))

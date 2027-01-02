@@ -97,6 +97,7 @@ workspace horizontally to inspect all selected columns.
 - `samyak model update` for one serving source, or `samyak model update all` (the only network commands; no API key)
 - Offline model-catalog browsing in `samyak view` after a refresh
 - `samyak app check` to find deprecated and retired models in an application, with opt-in CI failure and a GitHub Action
+- `samyak app deps` to find retiring models that installed Python packages use by default
 - `samyak model history` to inspect previously observed documented lifecycle changes (local; no network)
 - `samyak model query` for evidence-aware local capability queries over the saved model catalog
 
@@ -315,8 +316,8 @@ samyak app check ./my-ai-service --format json --output app-readiness.json
 ```
 
 Each deprecated or retired model is listed with its retirement date, the days
-remaining, and the documented replacement. Application code comes first, then the
-soonest shutdown.
+remaining, and the documented replacement. Application code comes first, then defaults
+and calls, then the soonest shutdown.
 
 **Rerouted models.** Some providers keep an old model ID working and answer it with
 another model, as Google does for `gemini-2.5-flash`. Samyak reports these as
@@ -366,6 +367,19 @@ Placeholders such as `n/a` are ignored.
 Findings are also labeled `application`, `test`, `example`, or `documentation`,
 judged from the file path. Benchmarks count as `test`.
 
+**Usage.** Findings in Python files also say how the model is used:
+
+| Usage | Meaning |
+| --- | --- |
+| `default` | Used unless something else is chosen, such as `def judge(model="gpt-4o")` or `os.getenv("MODEL", "gpt-4o")` |
+| `call` | Given directly to a call, such as `create(model="gpt-4o")` |
+| `option` | An entry in a list, enum, or lookup table |
+| `tokenizer` | Selects a tokenizer, which runs locally and keeps working |
+| `other` | Unclear, or a database migration, example, or description |
+
+Other file types have no usage label (`null` in JSON). The label changes the order, not
+the exit code.
+
 **Old data.** When a provider's saved records are more than 14 days old, the report
 warns, shows their age, and gives the refresh command. Age is tracked per provider,
 because refreshing one does not refresh the others.
@@ -400,6 +414,51 @@ samyak app check . --fail-within 30
 | `3` | Unexpected failure |
 
 An outdated catalog warns but does not fail the run.
+
+#### Models hidden in installed packages
+
+An app can depend on a model its own code never mentions, because a package it
+installed uses that model by default. Run this in the app's directory:
+
+```bash
+samyak app deps                    # uses ./.venv or ./venv
+samyak app deps --env path/to/venv
+```
+
+```text
+trulens-providers-openai 2.17.2   direct (imported in app/evals.py:3)
+  OpenAI provider, default model  gpt-4o-mini
+  Shuts down 2027-01-14 (12 days left)   Replacement: gpt-6-luna
+  trulens/providers/openai/provider.py:91
+  Fix: pass your own model, or upgrade if a newer version changed the default.
+```
+
+A package is **direct** when a Python file of the app imports it, tests included, and
+**indirect** otherwise. Direct packages come first, then the soonest shutdown. Only
+`default` and `call` uses are reported; the rest are counted in one line.
+
+Packages are read as text. Nothing is imported, run, installed, or downloaded, the
+environment's own Python is never started, and files that lead outside the environment
+are not read.
+
+`--format`, `--output`, `--fail-on`, `--fail-within`, and the exit codes work as they do
+for `app check`. Only `high` and `medium` confidence hits in direct packages can fail a
+run; add `--fail-include-indirect` for the rest. A missing environment or catalog exits
+`2`. A direct package that could not be checked prints a warning and does not fail the run.
+
+What it cannot tell you:
+
+- Whether your app is affected. It may pass its own model or never use that feature.
+- Anything about JavaScript packages, or model names in a package's YAML, JSON, or
+  compiled files, or names built at runtime.
+- Editable installs, and old installs without a `RECORD` file list. They are listed as not
+  checked. Packages borrowed from the system Python (`--system-site-packages`) are not seen.
+- Defaults kept in a lookup table, such as `{"openai": "gpt-4o"}`, which count as options.
+- Which service answers. A package for a gateway can name `gpt-4o` and serve it on other
+  dates. Names that suggest Azure or another host get `low` confidence, and open-weight
+  names such as `org/model` are only counted unless the file path names the provider.
+- Packages that list or serve models, such as `litellm` and the providers' own SDKs. They
+  are skipped and named in the report.
 
 #### GitHub Action
 
