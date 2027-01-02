@@ -1,0 +1,46 @@
+name: Action
+
+on:
+  pull_request:
+    paths:
+      - action.yml
+      - action/**
+      - .github/workflows/action.yml
+
+permissions:
+  contents: read
+
+jobs:
+  sample-apps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Create two small apps
+        run: |
+          mkdir -p action-check/current action-check/retired
+          printf 'from openai import OpenAI\n\nOpenAI().responses.create(model="%s", input="Hi")\n' \
+            "gpt-6.1-terra" > action-check/current/app.py
+          printf 'from openai import OpenAI\n\nOpenAI().responses.create(model="%s", input="Hi")\n' \
+            "gpt-5-mini" > action-check/retired/app.py
+      # If OpenAI deprecates this model, replace it above with a current one.
+      - name: Current model must pass
+        uses: ./
+        with:
+          path: action-check/current
+          providers: openai
+      - name: Retired model must fail
+        id: retired
+        continue-on-error: true
+        uses: ./
+        with:
+          path: action-check/retired
+          providers: openai
+      - name: Confirm the retired model failed the check
+        env:
+          OUTCOME: ${{ steps.retired.outcome }}
+        run: |
+          echo "Outcome: $OUTCOME"
+          test "$OUTCOME" = failure

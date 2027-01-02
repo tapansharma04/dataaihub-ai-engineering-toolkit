@@ -18,7 +18,7 @@ Corpus Intelligence inspects a local document directory, collects evidence, expl
 
 Keep a local catalog of provider-documented API models, verified from official documentation rather than guessed from marketing pages or live API probes.
 
-v0.5.0 covers these serving sources: **anthropic**, **fireworks**, **google**, **nvidia**, **openai**, and **together**. Refresh one provider, or refresh all of them sequentially with `samyak model update all`. Other providers' records stay in the overlay.
+v0.6.0 covers these serving sources: **anthropic**, **fireworks**, **google**, **nvidia**, **openai**, and **together**. Refresh one provider, or refresh all of them sequentially with `samyak model update all`. Other providers' records stay in the overlay.
 
 ```bash
 samyak model update openai
@@ -74,7 +74,7 @@ workspace horizontally to inspect all selected columns.
 - Data engineers validating knowledge-base handoffs
 - Platform and QA teams adding corpus checks to local workflows or CI
 
-## Features (v0.5.0)
+## Features (v0.6.0)
 
 - Corpus inventory (supported / unsupported / analyzed, by format)
 - Empty and whitespace-only document detection
@@ -418,14 +418,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: tapansharma04/dataaihub-ai-engineering-toolkit@main
+      - uses: tapansharma04/dataaihub-ai-engineering-toolkit@v0.6.0
         with:
           providers: openai anthropic
           fail-on: retired
           fail-within: "30"
 ```
 
-Pin a release tag or commit instead of `main` once one includes the Action.
+Use `v0.6.0` or later; earlier releases do not include the Action.
 
 | Input | Default | Purpose |
 | --- | --- | --- |
@@ -528,7 +528,7 @@ Samyak Corpus Intelligence Report
 
 Product:                  samyak
 Capability:               corpus
-Version:                  0.5.0
+Version:                  0.6.0
 
 Corpus
 ------
@@ -572,7 +572,7 @@ Example identity fields:
 {
   "product": "samyak",
   "capability": "corpus",
-  "version": "0.5.0"
+  "version": "0.6.0"
 }
 ```
 
@@ -660,7 +660,7 @@ Controlled detection validation covers empty documents, exact duplicates, size o
 - 0.4.2 reads Google AI Studio's December 2026 documentation format: HTML tables, `{#id}` heading anchors, `[**label**](url)` capability labels, and `not-supported` status text. Earlier Samyak versions fail the Google refresh against those pages with "Google models index did not list any Gemini API models".
 - 0.4.3 retires a Google model from a model page only through a version-list entry such as `Shut down: \`id\``. Earlier versions also took the first model id after the words "shut down" in prose, so a page saying a model "was shut down … use `lyria-4`" marked the recommended replacement as retired.
 - 0.5.0 adds **nvidia** as a serving source. `samyak model update all` now refreshes six providers and takes correspondingly longer.
-- Unreleased: retired OpenAI models are read from the current "Past deprecations" table, Anthropic's undated IDs are saved as aliases where its page states them, and rerouted Gemini models are no longer recorded as retired. Run `samyak model update` after upgrading. Older Samyak versions cannot read a catalog that contains the new `rerouting` fact.
+- 0.6.0 reads retired OpenAI models from the current "Past deprecations" table, saves Anthropic's undated IDs as aliases where its page states them, and no longer records rerouted Gemini models as retired. **After upgrading, you must run `samyak model update` for each provider you use**; until then `samyak app check` works from the old, incomplete data. Samyak 0.5.0 and earlier cannot read the refreshed catalog, so upgrade every installation that shares a cache directory.
 
 ## Samyak by DataAIHub
 
