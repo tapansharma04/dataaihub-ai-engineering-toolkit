@@ -167,9 +167,18 @@ _TOKEN_LABEL = re.compile(
     re.IGNORECASE,
 )
 _EXPLICITLY_UNAVAILABLE = re.compile(r"\b(not available|not supported|n/?a)\b", re.IGNORECASE)
-_CONDITIONAL_MAX_OUTPUT = re.compile(
-    r"^\*\*max output\*\*\s+[^\n]+\s+\(default synchronous\)\s*/\s*"
-    r"up to\s+[^\n]+\s+\(with\s+\[long decode\]\([^)]+\)\)\s*$",
+# Each documented wording is one whole pattern, so its two halves stay paired and
+# a new or mixed wording still fails the page.
+_TOKEN_COUNT = r"[1-9](?:\d{0,2}(?:,\d{3})+|\d*)"
+_LONG_DECODE_MAX_OUTPUT = re.compile(
+    rf"^\*\*max output\*\*\s+{_TOKEN_COUNT}\s+\(default synchronous\)\s*/\s*"
+    rf"up to\s+{_TOKEN_COUNT}\s+\(with\s+\[long decode\]\([^)]+\)\)\s*$",
+    re.IGNORECASE,
+)
+_SHARED_CONTEXT_MAX_OUTPUT = re.compile(
+    rf"^\*\*max output\*\*\s+{_TOKEN_COUNT}\s+\(default per request\)\s*/\s*"
+    rf"up to\s+{_TOKEN_COUNT}\s+"
+    r"\(shared across the unified 1M-token context window\)\s*$",
     re.IGNORECASE,
 )
 _ZERO_OUTPUT_TOKEN_LIMIT = re.compile(
@@ -657,7 +666,11 @@ def _has_unrepresentable_output_limit(raw: str) -> bool:
     return any(
         matcher.fullmatch(line.strip()) is not None
         for line in raw.splitlines()
-        for matcher in (_CONDITIONAL_MAX_OUTPUT, _ZERO_OUTPUT_TOKEN_LIMIT)
+        for matcher in (
+            _LONG_DECODE_MAX_OUTPUT,
+            _SHARED_CONTEXT_MAX_OUTPUT,
+            _ZERO_OUTPUT_TOKEN_LIMIT,
+        )
     )
 
 

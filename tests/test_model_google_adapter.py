@@ -236,6 +236,90 @@ def test_malformed_conditional_output_limit_still_fails_closed() -> None:
         )
 
 
+_HELIUM_MAX_OUTPUT = (
+    "65,536 (default per request) / up to 1,048,576 "
+    "(shared across the unified 1M-token context window)"
+)
+_CARBON_MAX_OUTPUT = (
+    "65,536 (default synchronous) / up to 1,048,576 (with [long decode](/docs/long-decode))"
+)
+
+
+def _page_with_max_output(fixture: str, slug: str, documented: str, changed: str):
+    body = (FIXTURES / "models" / fixture).read_text(encoding="utf-8")
+    assert body.count(documented) == 1
+    return captured_markdown(
+        source_id=model_page_source_id_from_url(model_page_url(slug)),
+        source_url=model_page_url(slug),
+        body=body.replace(documented, changed),
+        retrieved_at=RETRIEVED_AT,
+    )
+
+
+def test_helium_shared_context_output_limit_keeps_page_facts() -> None:
+    """Real 2027-01-02 page: a per-request default and a higher shared limit."""
+    catalog = catalog_from_google_sources(
+        (_model_page("models/aistudio-html-gemini-helium.md", model_page_url("gemini-helium")),),
+        generated_at=GENERATED_AT,
+        verified_at=VERIFIED_AT,
+        overlay=CatalogOverlay.BUNDLED,
+    )
+    (helium,) = catalog.models
+    assert helium.samyak_id == "google:gemini-helium"
+    assert helium.display_name.value == "Gemini Helium"
+    assert helium.context_window.value.tokens == 1_048_576
+    assert helium.context_window.value.kind is ContextWindowKind.COMBINED
+    assert helium.max_output_tokens.status is FactStatus.NOT_VERIFIED
+    assert helium.max_output_tokens.value is None
+    assert helium.input_modalities.value == (
+        Modality.TEXT,
+        Modality.IMAGE,
+        Modality.VIDEO,
+        Modality.AUDIO,
+    )
+    assert helium.output_modalities.value == (Modality.TEXT,)
+    assert helium.tool_calling.value is True
+    assert helium.structured_output.value is True
+
+
+@pytest.mark.parametrize(
+    "changed",
+    (
+        # Unknown wording in either half.
+        _HELIUM_MAX_OUTPUT.replace("default per request", "default"),
+        _HELIUM_MAX_OUTPUT.replace("shared across the unified 1M-token context window", "shared"),
+        # One half of each documented wording.
+        _HELIUM_MAX_OUTPUT.replace("default per request", "default synchronous"),
+        _CARBON_MAX_OUTPUT.replace("default synchronous", "default per request"),
+        # No real token number in one position.
+        _HELIUM_MAX_OUTPUT.replace("65,536", "varies"),
+        _HELIUM_MAX_OUTPUT.replace("up to 1,048,576", "up to the maximum"),
+        _HELIUM_MAX_OUTPUT.replace("65,536", "65,53"),
+        _HELIUM_MAX_OUTPUT.replace("65,536", "0"),
+        # Text after the documented wording.
+        _HELIUM_MAX_OUTPUT + " in preview",
+    ),
+)
+def test_changed_helium_output_limit_still_fails_closed(changed: str) -> None:
+    source = _page_with_max_output(
+        "aistudio-html-gemini-helium.md", "gemini-helium", _HELIUM_MAX_OUTPUT, changed
+    )
+    with pytest.raises(GoogleParseError, match="unparseable output token limit"):
+        parse_google_sources((source,))
+
+
+@pytest.mark.parametrize("number", ("65,536", "1,048,576"))
+def test_carbon_output_limit_requires_token_numbers(number: str) -> None:
+    source = _page_with_max_output(
+        "aistudio-html-gemini-4-carbon.md",
+        "gemini-4-carbon",
+        _CARBON_MAX_OUTPUT,
+        _CARBON_MAX_OUTPUT.replace(number, "varies"),
+    )
+    with pytest.raises(GoogleParseError, match="unparseable output token limit"):
+        parse_google_sources((source,))
+
+
 def test_decision_directive_table_bold_content_and_zero_output_are_recognized() -> None:
     catalog = catalog_from_google_sources(
         (
